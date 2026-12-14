@@ -4,6 +4,23 @@ Mono is a clean, glassy front end for your Spotify account. Audio is still playe
 Spotify app running in the background. Mono browses your library and controls playback through
 Spotify's Web API (Spotify Connect). You need Spotify Premium.
 
+## Screenshots
+
+<table>
+  <tr>
+    <td align="center"><img src="docs/screenshots/home.png" width="200" alt="Home"></td>
+    <td align="center"><img src="docs/screenshots/library.png" width="200" alt="Library"></td>
+    <td align="center"><img src="docs/screenshots/album.png" width="200" alt="Album page"></td>
+    <td align="center"><img src="docs/screenshots/now-playing.png" width="200" alt="Now playing"></td>
+  </tr>
+  <tr>
+    <td align="center"><b>Home</b></td>
+    <td align="center"><b>Library</b></td>
+    <td align="center"><b>Album</b></td>
+    <td align="center"><b>Now Playing</b></td>
+  </tr>
+</table>
+
 ## One-time setup (about 5 minutes)
 
 1. Go to https://developer.spotify.com/dashboard and click **Create app**.
