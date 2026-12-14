@@ -1,0 +1,43 @@
+# --- Secrets & machine-specific config -------------------------------------
+# Holds your Spotify client ID and your SDK path. Never commit it.
+local.properties
+# Signing keys and their passwords
+*.jks
+*.keystore
+*.p12
+*.pem
+keystore.properties
+signing.properties
+# Env files, in case any get added later
+.env
+.env.*
+secrets.properties
+
+# --- Build output ----------------------------------------------------------
+build/
+.gradle/
+.kotlin/
+.cxx/
+.externalNativeBuild/
+captures/
+*.apk
+*.aab
+*.ap_
+*.dex
+output-metadata.json
+app/release/
+app/debug/
+
+# --- IDE / editor (can contain local paths and usernames) ------------------
+.idea/
+*.iml
+.vscode/
+.navigation/
+*.swp
+
+# --- OS junk & logs ----------------------------------------------------------
+.DS_Store
+Thumbs.db
+desktop.ini
+*.log
+*.hprof

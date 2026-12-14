@@ -1,0 +1,8 @@
+# Copy this file to "local.properties" (same folder) and fill in your own values.
+# local.properties is git-ignored, so your client ID stays on your machine.
+
+# Your Spotify app's Client ID, from https://developer.spotify.com/dashboard
+spotify.clientId=YOUR_CLIENT_ID
+
+# Path to your Android SDK. Android Studio fills this in automatically on first sync.
+# sdk.dir=C\:\\Users\\YOU\\AppData\\Local\\Android\\Sdk
