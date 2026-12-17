@@ -79,7 +79,7 @@ sealed interface Connection {
  */
 class RemoteController(
     private val appContext: Context,
-    private val api: SpotifyApi,
+    val api: SpotifyApi,
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val images = ImageLoader(appContext)
@@ -137,10 +137,19 @@ class RemoteController(
     private var lastContext: String? = null
     private val contextNames = HashMap<String, String?>()
 
+    /** Spotify's media session on this phone: the source of truth for "is Spotify running". */
+    private val local = LocalSpotify(appContext).also { it.onChange = ::onLocalChange }
+    /** Whether Mono may read Spotify's session (Notification access is switched on). */
+    val localAccess: StateFlow<Boolean> = local.hasAccess
+    val localPromptDismissed: StateFlow<Boolean> = local.promptDismissed
+    fun openLocalAccessSettings() = local.openAccessSettings()
+    fun dismissLocalAccessPrompt() = local.dismissPrompt()
+
     // ---------------------------------------------------------------- lifecycle
 
     /** Start following playback (call when the app comes to the foreground). */
     fun connect() {
+        local.start()
         if (pollJob?.isActive == true) return
         if (!isSpotifyInstalled()) {
             _connection.value = Connection.Failed("Install the Spotify app on this phone, then come back.")
@@ -157,6 +166,7 @@ class RemoteController(
 
     /** Stop polling (call when the app goes to the background). */
     fun disconnect() {
+        local.stop()
         pollJob?.cancel()
         pollJob = null
         refreshJob?.cancel()
@@ -173,6 +183,17 @@ class RemoteController(
         }
         pollJob?.cancel()
         pollJob = null
+        connect()
+    }
+
+    /** Settings → Reconnect: brings Spotify up (so it checks in with Spotify's servers) and restarts following it. */
+    fun reconnectSpotify() {
+        appContext.packageManager.getLaunchIntentForPackage(SPOTIFY_PACKAGE)?.let {
+            appContext.startActivity(it.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        }
+        pollJob?.cancel()
+        pollJob = null
+        local.stop()
         connect()
     }
 
@@ -198,6 +219,85 @@ class RemoteController(
         _isPlaying.value = np != null && !np.paused
     }
 
+    // ---------------------------------------------------------------- local session
+
+    /** Spotify's session on the phone changed: show it right away, then let the Web API fill in. */
+    private fun onLocalChange() {
+        val t = local.track.value ?: return
+        val before = _nowPlaying.value?.uri
+        applyLocal(t)
+        if (_nowPlaying.value?.uri != before) scope.launch { refresh() }
+    }
+
+    /**
+     * Shows what Spotify's own session reports. It's always current, so it wins over the Web API
+     * for the track, position and play state; the Web API adds shuffle, repeat, artists and so on.
+     */
+    private fun applyLocal(t: LocalTrack) {
+        _connection.value = Connection.Connected
+        emptySince = 0L
+        val cur = _nowPlaying.value
+        // Spotify normally gives its track URI; if not, match the current song by title.
+        val uri = if (!t.uri.startsWith("spotify:") && cur != null && cur.title == t.title) cur.uri else t.uri
+        val pending = pendingUri
+        if (pending != null) {
+            val stale = synchronized(staleUris) { uri in staleUris }
+            when {
+                uri == pending -> { pendingUri = null; synchronized(staleUris) { staleUris.clear() } }
+                stale && SystemClock.elapsedRealtime() < pendingUntil -> return
+                else -> { pendingUri = null; synchronized(staleUris) { staleUris.clear() } }
+            }
+        }
+        val same = cur != null && cur.uri == uri
+        val localArtKey = "local:$uri"
+        val imageUrl = when {
+            same -> cur!!.imageUrl
+            t.artUrl != null -> t.artUrl
+            t.art != null -> localArtKey
+            else -> null
+        }
+        setNowPlaying(NowPlaying(
+            uri = uri,
+            title = t.title,
+            artist = t.artist.ifEmpty { if (same) cur!!.artist else "" },
+            album = t.album.ifEmpty { if (same) cur!!.album else "" },
+            durationMs = if (t.durationMs > 0) t.durationMs else if (same) cur!!.durationMs else 0,
+            positionMs = t.positionMs,
+            stamp = t.stamp,
+            paused = t.paused,
+            shuffle = cur?.shuffle ?: false,
+            repeatMode = cur?.repeatMode ?: 0,
+            canNext = if (same) cur!!.canNext else true,
+            canPrev = if (same) cur!!.canPrev else true,
+            canSeek = if (same) cur!!.canSeek else true,
+            artists = if (same) cur!!.artists else emptyList(),
+            imageUrl = imageUrl,
+        ))
+        if (!same) {
+            when {
+                t.artUrl != null && t.artUrl != lastImageUrl -> {
+                    lastImageUrl = t.artUrl
+                    scope.launch { loadArtwork(t.artUrl) }
+                }
+                t.artUrl == null && t.art != null -> {
+                    lastImageUrl = localArtKey
+                    val bmp = t.art
+                    scope.launch {
+                        val colors = withContext(Dispatchers.Default) { extractColors(bmp) }
+                        if (lastImageUrl == localArtKey) _artwork.value = Artwork(localArtKey, bmp.asImageBitmap(), colors)
+                    }
+                }
+            }
+            if (uri.startsWith("spotify:") && uri != lastTrack) {
+                lastTrack = uri
+                scope.launch { _liked.value = isSaved(uri) }
+            }
+        }
+    }
+
+    /** The local track, if it can be trusted to name the same kind of URI the Web API uses. */
+    private fun localSpotifyTrack(): LocalTrack? = local.track.value?.takeIf { it.uri.startsWith("spotify:") }
+
     /** Fetches the player state. Returns true if something is playing. */
     private suspend fun refresh(): Boolean {
         val started = epoch
@@ -209,15 +309,20 @@ class RemoteController(
             throw e // a superseded poll, not a network problem
         } catch (e: Exception) {
             Log.w(TAG, "Player state failed", e)
+            local.track.value?.let { applyLocal(it); return !it.paused }
             _connection.value = Connection.Failed("Can't reach Spotify. Check your connection.")
             return false
         }
         if (started != epoch) return _nowPlaying.value?.paused == false
 
+        val empty = r.code == 204 || (r.ok && r.json?.optJSONObject("item") == null)
+        // Spotify's servers often "forget" the phone while Spotify is open and idle. The phone's
+        // own session knows better: show that instead of an empty player.
+        if (empty) local.track.value?.let { applyLocal(it); return !it.paused }
+
         when {
-            pendingUri != null && SystemClock.elapsedRealtime() < pendingUntil &&
-                (r.code == 204 || (r.ok && r.json?.optJSONObject("item") == null)) -> return true
-            r.code == 204 || (r.ok && r.json?.optJSONObject("item") == null) -> {
+            pendingUri != null && SystemClock.elapsedRealtime() < pendingUntil && empty -> return true
+            empty -> {
                 // Nothing playing according to Spotify Connect. This also happens for a while
                 // when Spotify's servers lose track of the phone (e.g. after a burst of skips)
                 // even though music is still playing: keep showing the last song, with working
@@ -247,6 +352,9 @@ class RemoteController(
         val j = r.json!!
         val item = j.getJSONObject("item")
         val uri = item.optString("uri")
+        // The phone is playing something else than the servers think (they lag): trust the phone.
+        val phone = localSpotifyTrack()
+        if (phone != null && phone.uri != uri) { applyLocal(phone); return !phone.paused }
         // Spotify takes a moment to report a track we just started: keep showing ours until it does.
         val pending = pendingUri
         if (pending != null) {
@@ -264,7 +372,8 @@ class RemoteController(
         val album = item.optJSONObject("album")
         val show = item.optJSONObject("show")
         val disallows = j.optJSONObject("actions")?.optJSONObject("disallows")
-        val playing = j.optBoolean("is_playing")
+        // Position and play state straight from the phone when we have them: always current.
+        val playing = phone?.let { !it.paused } ?: j.optBoolean("is_playing")
 
         setNowPlaying(NowPlaying(
             uri = uri,
@@ -272,8 +381,8 @@ class RemoteController(
             artist = if (isEpisode) show?.optString("name").orEmpty() else item.artistNames(),
             album = album?.optString("name").orEmpty(),
             durationMs = item.optLong("duration_ms"),
-            positionMs = j.optLong("progress_ms"),
-            stamp = SystemClock.elapsedRealtime(),
+            positionMs = phone?.positionMs ?: j.optLong("progress_ms"),
+            stamp = phone?.stamp ?: SystemClock.elapsedRealtime(),
             paused = !playing,
             shuffle = j.optBoolean("shuffle_state"),
             repeatMode = when (j.optString("repeat_state")) { "track" -> 1; "context" -> 2; else -> 0 },
@@ -405,9 +514,17 @@ class RemoteController(
 
     fun toggleLike() {
         val uri = _nowPlaying.value?.uri ?: return
+        setLiked(uri, !_liked.value)
+    }
+
+    /** Whether any song is in Liked Songs (the playing one is answered from memory). */
+    suspend fun isLiked(uri: String): Boolean =
+        if (uri == _nowPlaying.value?.uri && lastTrack == uri) _liked.value else isSaved(uri)
+
+    /** Adds a song to Liked Songs, or removes it. */
+    fun setLiked(uri: String, add: Boolean) {
         if (!uri.startsWith("spotify:track:")) return
-        val add = !_liked.value
-        _liked.value = add
+        if (uri == _nowPlaying.value?.uri) _liked.value = add
         scope.launch {
             runCatching {
                 val id = uri.substringAfterLast(':')
@@ -474,10 +591,29 @@ class RemoteController(
     private fun q(path: String, devicePath: String) =
         if (devicePath.isEmpty()) path else path + (if ('?' in path) "&" else "?") + devicePath
 
+    /**
+     * Sends a command straight to Spotify on this phone when its session is there: instant, and
+     * works even while Spotify's servers have lost track of the phone. Returns false if it isn't.
+     */
+    private fun localCommand(
+        optimistic: (NowPlaying) -> NowPlaying? = { null },
+        send: (android.media.session.MediaController.TransportControls) -> Unit,
+    ): Boolean {
+        val controls = local.controls ?: return false
+        if (local.track.value == null) return false
+        epoch++
+        _nowPlaying.value?.let { np -> optimistic(np)?.let { setNowPlaying(it) } }
+        runCatching { send(controls) }.onFailure { Log.w(TAG, "Local command failed", it); return false }
+        scheduleRefresh()
+        return true
+    }
+
     fun togglePlay() {
         val np = _nowPlaying.value ?: return
         val now = SystemClock.elapsedRealtime()
-        command({ it.copy(paused = !np.paused, positionMs = np.positionAt(now), stamp = now) }) { d ->
+        val flip = { it: NowPlaying -> it.copy(paused = !np.paused, positionMs = np.positionAt(now), stamp = now) }
+        if (localCommand(flip) { if (np.paused) it.play() else it.pause() }) return
+        command(flip) { d ->
             api.call("PUT", q(if (np.paused) "/me/player/play" else "/me/player/pause", d))
         }
     }
@@ -485,6 +621,7 @@ class RemoteController(
     fun next() {
         markSkip(+1)
         upNext?.let { showOptimistic(it) }
+        if (localCommand { it.skipToNext() }) return
         command { d -> api.call("POST", q("/me/player/next", d)) }
     }
 
@@ -502,6 +639,9 @@ class RemoteController(
             goingBack = true
             showOptimistic(before)
         }
+        // Spotify's own "previous" restarts a song that's a few seconds in, so only use it early on.
+        val early = np == null || np.positionAt(SystemClock.elapsedRealtime()) <= 3000
+        if (early && localCommand { it.skipToPrevious() }) return
         command { d -> api.call("POST", q("/me/player/previous", d)) }
     }
 
@@ -512,7 +652,13 @@ class RemoteController(
     /** +1 if the last track change was "next" (or automatic), -1 right after "previous". */
     fun skipDirection(): Int = if (SystemClock.elapsedRealtime() - skipAt < 6000) skipDir else 1
 
-    fun seekTo(ms: Long) = command({ it.copy(positionMs = ms, stamp = SystemClock.elapsedRealtime()) }) { d ->
+    fun seekTo(ms: Long) {
+        val moved = { it: NowPlaying -> it.copy(positionMs = ms, stamp = SystemClock.elapsedRealtime()) }
+        if (localCommand(moved) { it.seekTo(ms) }) return
+        seekRemote(ms, moved)
+    }
+
+    private fun seekRemote(ms: Long, moved: (NowPlaying) -> NowPlaying) = command(moved) { d ->
         api.call("PUT", q("/me/player/seek?position_ms=$ms", d))
     }
 

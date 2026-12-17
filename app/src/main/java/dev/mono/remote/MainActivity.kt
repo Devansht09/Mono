@@ -18,6 +18,7 @@ import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import dev.mono.remote.data.MonoGraph
 import dev.mono.remote.data.RemoteController
 import dev.mono.remote.data.Session
 import dev.mono.remote.data.SpotifyApi
@@ -46,7 +47,7 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
 
         session = Session(this)
-        api = SpotifyApi(session, BuildConfig.SPOTIFY_CLIENT_ID, onAuthExpired = ::startLogin)
+        api = MonoGraph.api(this).also { it.onAuthExpired = ::startLogin }
         remote = RemoteController(applicationContext, api)
         themeMode = runCatching { ThemeMode.valueOf(session.themeMode) }.getOrDefault(ThemeMode.Dark)
         signedIn = session.hasCredentials
@@ -109,6 +110,13 @@ class MainActivity : ComponentActivity() {
 
     override fun onStop() {
         super.onStop()
+        remote.disconnect()
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        // The API client outlives this activity (the background listener uses it too).
+        api.onAuthExpired = {}
         remote.disconnect()
     }
 
@@ -186,6 +194,8 @@ class MainActivity : ComponentActivity() {
             "user-library-modify",
             "playlist-read-private",
             "playlist-read-collaborative",
+            "playlist-modify-public",
+            "playlist-modify-private",
             "user-read-recently-played",
             "user-read-playback-state",
             "user-modify-playback-state",

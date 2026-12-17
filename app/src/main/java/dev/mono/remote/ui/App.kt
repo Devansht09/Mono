@@ -33,6 +33,9 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
@@ -481,8 +484,12 @@ fun MonoApp(
             themeMode = themeMode,
             onThemeChange = onThemeChange,
             onLogout = { settingsOpen = false; onLogout() },
+            onReconnect = { settingsOpen = false; remote.reconnectSpotify() },
             onClose = { settingsOpen = false },
         )
+
+        // Hold-a-song menu: above everything, including the player.
+        SongMenuOverlay(remote, haze)
     }
 }
 
@@ -1064,10 +1071,15 @@ private fun TabItem(t: Tab, selected: Boolean, modifier: Modifier, onClick: () -
 @Composable
 private fun ConnectionBanner(remote: RemoteController, modifier: Modifier) {
     val conn by remote.connection.collectAsStateWithLifecycle()
+    val hasAccess by remote.localAccess.collectAsStateWithLifecycle()
+    val dismissed by remote.localPromptDismissed.collectAsStateWithLifecycle()
     val top = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
     val failed = conn as? Connection.Failed
+    // Without Notification access Mono only has Spotify's servers to go on, and they regularly
+    // forget the phone while Spotify is open. Ask once; a failure message takes priority.
+    val askAccess = failed == null && !hasAccess && !dismissed
     AnimatedVisibility(
-        visible = failed != null,
+        visible = failed != null || askAccess,
         enter = expandVertically(Motion.smooth()) + fadeIn(),
         exit = shrinkVertically(Motion.smooth()) + fadeOut(),
         modifier = modifier,
@@ -1077,12 +1089,27 @@ private fun ConnectionBanner(remote: RemoteController, modifier: Modifier) {
                 .padding(top = top + 50.dp, start = 16.dp, end = 16.dp)
                 .clip(RoundedCornerShape(16.dp))
                 .background(Color(0xF0302024))
-                .pressable(scaleTo = 0.97f, onClick = remote::retry)
+                .pressable(scaleTo = 0.97f, onClick = if (askAccess) remote::openLocalAccessSettings else remote::retry)
                 .padding(horizontal = 14.dp, vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Text(failed?.message ?: "", style = Type.Footnote, modifier = Modifier.weight(1f))
-            Icon(Icons.Rounded.Refresh, "Retry", tint = Accent, modifier = Modifier.padding(start = 10.dp).size(20.dp))
+            if (askAccess) {
+                Column(Modifier.weight(1f)) {
+                    Text("Always see what Spotify is playing", style = Type.Footnote.copy(fontWeight = FontWeight.SemiBold))
+                    Text(
+                        "Tap, then turn on Notification access for Mono. It only reads Spotify's player, never your notifications.",
+                        style = Type.Footnote, color = Color.White.copy(alpha = 0.7f),
+                    )
+                }
+                Icon(
+                    Icons.Rounded.Close, "Not now", tint = Color.White.copy(alpha = 0.6f),
+                    modifier = Modifier.padding(start = 10.dp).size(20.dp)
+                        .clickable(remember { MutableInteractionSource() }, indication = null, onClick = remote::dismissLocalAccessPrompt),
+                )
+            } else {
+                Text(failed?.message ?: "", style = Type.Footnote, modifier = Modifier.weight(1f))
+                Icon(Icons.Rounded.Refresh, "Retry", tint = Accent, modifier = Modifier.padding(start = 10.dp).size(20.dp))
+            }
         }
     }
 }

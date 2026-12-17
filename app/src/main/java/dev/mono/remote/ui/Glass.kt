@@ -92,6 +92,16 @@ fun Modifier.liquidGlass(
         shape = shape,
     )
 
+/** Just the frosted blur + tint of [liquidGlass], for surfaces that draw their own edge. */
+fun Modifier.glassBlur(state: HazeState, palette: MonoPalette): Modifier = this.hazeEffect(state) {
+    backgroundColor = palette.bg
+    inputScale = HazeInputScale.Auto
+    blurRadius = 26.dp
+    noiseFactor = 0.03f
+    tints = listOf(HazeTint(palette.glassTint))
+    fallbackTint = HazeTint(palette.glassFallback)
+}
+
 /** Springy press-to-shrink, no ripple. */
 fun Modifier.pressable(
     enabled: Boolean = true,

@@ -104,6 +104,7 @@ import dev.chrisbanes.haze.HazeState
 import dev.chrisbanes.haze.HazeTint
 import dev.chrisbanes.haze.hazeEffect
 import dev.chrisbanes.haze.hazeSource
+import dev.mono.remote.data.ArtistInfo
 import dev.mono.remote.data.AuthExpired
 import dev.mono.remote.data.Collection
 import dev.mono.remote.data.Kind
@@ -366,9 +367,19 @@ private fun ListSkeleton(rows: Int = 8) {
 // ------------------------------------------------------------------ cards & rows
 
 @Composable
-private fun Card(title: String, subtitle: String, url: String?, size: Dp = 156.dp, liked: Boolean = false, onClick: () -> Unit) {
+private fun Card(
+    title: String, subtitle: String, url: String?, size: Dp = 156.dp, liked: Boolean = false,
+    /** What a long press lifts out (playlists); null = tap only. */
+    hold: (() -> HoldSubject?)? = null,
+    onClick: () -> Unit,
+) {
     val art = remember { arrayOfNulls<Rect>(1) }
-    Column(Modifier.width(size).pressable(scaleTo = 0.95f) { TapOrigin.mark(art[0], url, liked); onClick() }) {
+    val tap = { TapOrigin.mark(art[0], url, liked); onClick() }
+    Column(
+        Modifier.width(size).then(
+            if (hold != null) Modifier.holdPress(hold, HoldStyle.Tile(size), tap) else Modifier.pressable(scaleTo = 0.95f, onClick = tap),
+        ),
+    ) {
         Art(url, Modifier.size(size).boundsInto(art), corner = 10.dp, liked = liked)
         Text(title, style = Type.Footnote, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(top = 7.dp))
         Text(subtitle, style = Type.Footnote, color = LocalPalette.current.secondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -376,10 +387,11 @@ private fun Card(title: String, subtitle: String, url: String?, size: Dp = 156.d
 }
 
 @Composable
-private fun CollectionRow(c: Collection, onClick: () -> Unit) {
+private fun CollectionRow(c: Collection, hold: (() -> HoldSubject?)? = null, onClick: () -> Unit) {
     val p = LocalPalette.current
     val art = remember { arrayOfNulls<Rect>(1) }
-    Column(Modifier.rowPress { TapOrigin.mark(art[0], c.imageUrl, c.kind == Kind.Liked, 6.dp); onClick() }) {
+    val tap = { TapOrigin.mark(art[0], c.imageUrl, c.kind == Kind.Liked, 6.dp); onClick() }
+    Column(if (hold != null) Modifier.holdPress(hold, HoldStyle.Row, tap) else Modifier.rowPress(tap)) {
         Row(Modifier.padding(start = 20.dp, end = 14.dp, top = 7.dp, bottom = 7.dp), verticalAlignment = Alignment.CenterVertically) {
             Art(c.imageUrl, Modifier.size(56.dp).boundsInto(art), corner = 6.dp, liked = c.kind == Kind.Liked)
             Column(Modifier.weight(1f).padding(horizontal = 14.dp)) {
@@ -401,7 +413,8 @@ private fun SongRow(song: Song, showArt: Boolean, env: ScreenEnv, onClick: () ->
     val currentUri by env.remote.currentUri.collectAsStateWithLifecycle()
     val playing by env.remote.isPlaying.collectAsStateWithLifecycle()
     val isCurrent = currentUri == song.uri
-    Column(Modifier.rowPress(onClick)) {
+    // Tap plays; hold lifts the song out with Add to Playlist / Liked Songs / Share.
+    Column(Modifier.songPress(SongRef(song.uri, song.title, song.artist, song.imageUrl), onClick)) {
         Row(Modifier.padding(start = 20.dp, end = 20.dp, top = 8.dp, bottom = 8.dp), verticalAlignment = Alignment.CenterVertically) {
             if (showArt) {
                 Box(contentAlignment = Alignment.Center) {
@@ -428,7 +441,11 @@ private fun SongRow(song: Song, showArt: Boolean, env: ScreenEnv, onClick: () ->
 }
 
 @Composable
-private fun ProfileButton(onClick: () -> Unit) {
+private fun ProfileButton(api: SpotifyApi, onClick: () -> Unit) {
+    // Your Spotify profile picture; the generic person icon if there isn't one.
+    val avatar by produceState(api.avatarUrl, api.generation) {
+        value = runCatching { api.me(); api.avatarUrl }.getOrNull()
+    }
     Box(
         Modifier
             .size(34.dp)
@@ -438,6 +455,14 @@ private fun ProfileButton(onClick: () -> Unit) {
         contentAlignment = Alignment.Center,
     ) {
         Icon(Icons.Rounded.Person, "Settings", tint = Color.White.copy(alpha = 0.85f), modifier = Modifier.size(20.dp))
+        if (avatar != null) {
+            coil.compose.AsyncImage(
+                model = avatar,
+                contentDescription = "Settings",
+                contentScale = androidx.compose.ui.layout.ContentScale.Crop,
+                modifier = Modifier.matchParentSize(),
+            )
+        }
     }
 }
 
@@ -446,11 +471,11 @@ private fun ProfileButton(onClick: () -> Unit) {
 @Composable
 fun HomeScreen(env: ScreenEnv) {
     val recent by rememberLoad(env.api) { env.api.recentlyPlayed() }
-    val playlists by rememberLoad(env.api) { env.api.playlists() }
+    val playlists by rememberLoad(env.api, env.api.playlistsVersion) { env.api.playlists() }
     val albums by rememberLoad(env.api) { env.api.albums() }
     val name by rememberLoad(env.api) { env.api.me() }
 
-    TitledList(env, title = "Home", trailing = { ProfileButton(env.openSettings) }) {
+    TitledList(env, title = "Home", trailing = { ProfileButton(env.api, env.openSettings) }) {
         item {
             val greeting = (name as? Load.Ok)?.value?.substringBefore(' ')
             AnimatedVisibility(greeting != null, enter = fadeIn(tween(400))) {
@@ -462,7 +487,9 @@ fun HomeScreen(env: ScreenEnv) {
             LoadSwitch(recent, { CardRowSkeleton() }) { songs ->
                 LazyRow(contentPadding = PaddingValues(horizontal = 20.dp), horizontalArrangement = Arrangement.spacedBy(14.dp)) {
                     items(songs, key = { it.uri }) { s ->
-                        Card(s.title, s.artist, s.imageUrl) { env.remote.playSong(s, null) }
+                        Card(s.title, s.artist, s.imageUrl, hold = { HoldSubject.Song(SongRef(s.uri, s.title, s.artist, s.imageUrl)) }) {
+                            env.remote.playSong(s, null)
+                        }
                     }
                 }
             }
@@ -471,7 +498,9 @@ fun HomeScreen(env: ScreenEnv) {
         item {
             LoadSwitch(playlists, { CardRowSkeleton() }) { list ->
                 LazyRow(contentPadding = PaddingValues(horizontal = 20.dp), horizontalArrangement = Arrangement.spacedBy(14.dp)) {
-                    items(list, key = { it.uri }) { c -> Card(c.title, c.subtitle, c.imageUrl) { env.push(Route.Detail(c)) } }
+                    items(list.filter { it.uri !in env.api.removedPlaylists }, key = { it.uri }) { c ->
+                        Card(c.title, c.subtitle, c.imageUrl, hold = playlistHold(env, c)) { env.push(Route.Detail(c)) }
+                    }
                 }
             }
         }
@@ -494,7 +523,7 @@ fun LibraryScreen(env: ScreenEnv) {
     val albums by rememberLoad(env.api) { env.api.albums() }
     val liked by rememberLoad(env.api) { env.api.likedCollection() }
 
-    TitledList(env, title = "Library", trailing = { ProfileButton(env.openSettings) }) {
+    TitledList(env, title = "Library", trailing = { ProfileButton(env.api, env.openSettings) }) {
         item {
             Column {
                 HorizontalDivider(Modifier.padding(start = 20.dp), thickness = 0.5.dp, color = p.separator)
@@ -544,7 +573,7 @@ private fun LibraryLink(icon: androidx.compose.ui.graphics.vector.ImageVector, l
 
 @Composable
 fun ShelfScreen(env: ScreenEnv, kind: ShelfKind, backLabel: String) {
-    val load by rememberLoad(env.api, kind) {
+    val load by rememberLoad(env.api, kind, env.api.playlistsVersion) {
         when (kind) {
             ShelfKind.Playlists -> listOf(env.api.likedCollection()) + env.api.playlists()
             ShelfKind.Albums -> env.api.albums()
@@ -552,7 +581,9 @@ fun ShelfScreen(env: ScreenEnv, kind: ShelfKind, backLabel: String) {
     }
     TitledList(env, title = kind.title, backLabel = backLabel) {
         when (val l = load) {
-            is Load.Ok -> items(l.value, key = { it.uri.ifEmpty { it.id } }) { c -> CollectionRow(c) { env.push(Route.Detail(c)) } }
+            is Load.Ok -> items(l.value.filter { it.uri !in env.api.removedPlaylists }, key = { it.uri.ifEmpty { it.id } }) { c ->
+                CollectionRow(c, hold = playlistHold(env, c)) { env.push(Route.Detail(c)) }
+            }
             is Load.Loading -> item { ListSkeleton() }
             is Load.Err -> item { Text(l.message, color = LocalPalette.current.secondary, modifier = Modifier.padding(20.dp)) }
         }
@@ -703,9 +734,27 @@ fun SearchScreen(env: ScreenEnv) {
             is Load.Err -> item { Text(r.message, color = p.secondary, modifier = Modifier.padding(20.dp)) }
             is Load.Ok -> {
                 val res = r.value
+                // An artist whose name matches the query is almost certainly what was meant.
+                val q = query.trim()
+                val top = res.artists.firstOrNull()?.takeIf {
+                    it.name.equals(q, ignoreCase = true) || (q.length >= 3 && it.name.startsWith(q, ignoreCase = true))
+                }
+                val otherArtists = res.artists.filter { it.id != top?.id }
+                if (top != null) {
+                    item { SectionHeader("Top Result") }
+                    item(key = "top" + top.id) { TopArtistResult(top) { env.push(Route.Artist(top.id, top.name)) } }
+                    if (otherArtists.isNotEmpty()) {
+                        item { SectionHeader("Artists") }
+                        item(key = "artists") { ArtistRow(otherArtists) { env.push(Route.Artist(it.id, it.name)) } }
+                    }
+                }
                 if (res.songs.isNotEmpty()) {
                     item { SectionHeader("Songs") }
                     items(res.songs, key = { "s" + it.uri }) { s -> SongRow(s, showArt = true, env = env) { env.remote.playSong(s, null) } }
+                }
+                if (top == null && otherArtists.isNotEmpty()) {
+                    item { SectionHeader("Artists") }
+                    item(key = "artists") { ArtistRow(otherArtists) { env.push(Route.Artist(it.id, it.name)) } }
                 }
                 if (res.albums.isNotEmpty()) {
                     item { SectionHeader("Albums") }
@@ -713,8 +762,50 @@ fun SearchScreen(env: ScreenEnv) {
                 }
                 if (res.playlists.isNotEmpty()) {
                     item { SectionHeader("Playlists") }
-                    items(res.playlists, key = { "p" + it.uri }) { c -> CollectionRow(c) { env.push(Route.Detail(c)) } }
+                    items(res.playlists.filter { it.uri !in env.api.removedPlaylists }, key = { "p" + it.uri }) { c ->
+                        CollectionRow(c, hold = playlistHold(env, c)) { env.push(Route.Detail(c)) }
+                    }
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun TopArtistResult(a: ArtistInfo, onClick: () -> Unit) {
+    val p = LocalPalette.current
+    Row(
+        Modifier
+            .padding(horizontal = 20.dp, vertical = 4.dp)
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp))
+            .background(p.elevated)
+            .pressable(scaleTo = 0.97f, onClick = onClick)
+            .padding(14.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Art(a.imageUrl, Modifier.size(84.dp), corner = 42.dp)
+        Column(Modifier.weight(1f).padding(horizontal = 16.dp)) {
+            Text(a.name, style = Type.Title2, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            Text("Artist", style = Type.Subhead, color = p.secondary)
+        }
+        Icon(Icons.Rounded.ChevronRight, null, tint = p.tertiary, modifier = Modifier.size(22.dp))
+    }
+}
+
+@Composable
+private fun ArtistRow(artists: List<ArtistInfo>, onClick: (ArtistInfo) -> Unit) {
+    LazyRow(contentPadding = PaddingValues(horizontal = 20.dp), horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+        items(artists, key = { it.id }) { a ->
+            Column(
+                Modifier.width(104.dp).pressable(scaleTo = 0.95f) { onClick(a) },
+                horizontalAlignment = Alignment.CenterHorizontally,
+            ) {
+                Art(a.imageUrl, Modifier.size(104.dp), corner = 52.dp)
+                Text(
+                    a.name, style = Type.Footnote, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    textAlign = TextAlign.Center, modifier = Modifier.padding(top = 7.dp),
+                )
             }
         }
     }
@@ -727,7 +818,7 @@ fun ArtistScreen(env: ScreenEnv, artistId: String, name: String, backLabel: Stri
     val p = LocalPalette.current
     val info by rememberLoad(env.api, artistId) { env.api.artist(artistId) }
     val top by rememberLoad(env.api, artistId) { env.api.artistTopSongs(artistId, name) }
-    val albums by rememberLoad(env.api, artistId) { env.api.artistAlbums(artistId) }
+    val disco by rememberLoad(env.api, artistId) { env.api.artistDiscography(artistId) }
     val image = (info as? Load.Ok)?.value?.imageUrl
 
     TitledList(env, title = name, largeTitle = false, backLabel = backLabel, collapseAfterItem = 0, heroHeader = true) {
@@ -778,16 +869,45 @@ fun ArtistScreen(env: ScreenEnv, artistId: String, name: String, backLabel: Stri
             is Load.Loading -> item { ListSkeleton(5) }
             is Load.Err -> item { Text(t.message, style = Type.Footnote, color = p.secondary, modifier = Modifier.padding(horizontal = 20.dp)) }
         }
-        val albumList = (albums as? Load.Ok)?.value.orEmpty()
-        if (albumList.isNotEmpty()) {
-            item { SectionHeader("Albums") }
-            item {
+        val d = (disco as? Load.Ok)?.value
+        val topSongs = (top as? Load.Ok)?.value.orEmpty()
+        // Spotify doesn't tell personal apps how popular an album is, so rank releases by how many
+        // of the artist's top songs are on them; the rest keep Spotify's newest-first order.
+        fun ranked(list: List<Collection>): List<Collection> {
+            val hits = topSongs.mapNotNull { it.albumId }.groupingBy { it }.eachCount()
+            val firstHit = topSongs.mapNotNull { it.albumId }.distinct()
+                .associateWith { id -> topSongs.indexOfFirst { it.albumId == id } }
+            return list.sortedWith(compareByDescending<Collection> { hits[it.id] ?: 0 }.thenBy { firstHit[it.id] ?: Int.MAX_VALUE })
+        }
+        if (d == null && disco is Load.Loading) {
+            item { SectionHeader("Top Albums") }
+            item { CardRowSkeleton() }
+        }
+        if (d != null && d.albums.isNotEmpty()) {
+            item { SectionHeader("Top Albums") }
+            item(key = "albums") {
                 LazyRow(contentPadding = PaddingValues(horizontal = 20.dp), horizontalArrangement = Arrangement.spacedBy(14.dp)) {
-                    items(albumList, key = { it.uri }) { c -> Card(c.title, c.subtitle, c.imageUrl) { env.push(Route.Detail(c)) } }
+                    items(ranked(d.albums), key = { it.uri }) { c -> Card(c.title, releaseYear(c), c.imageUrl) { env.push(Route.Detail(c)) } }
                 }
             }
         }
+        if (d != null && d.singles.isNotEmpty()) {
+            item { SectionHeader("Singles & EPs") }
+            item(key = "singles") {
+                LazyRow(contentPadding = PaddingValues(horizontal = 20.dp), horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+                    items(d.singles, key = { it.uri }) { c -> Card(c.title, releaseYear(c), c.imageUrl, size = 132.dp) { env.push(Route.Detail(c)) } }
+                }
+            }
+        }
+        item { Spacer(Modifier.height(24.dp)) }
     }
+}
+
+private fun releaseYear(c: Collection): String = c.year ?: c.subtitle
+
+/** Long-press subject for a playlist (Liked Songs and albums have none). */
+private fun playlistHold(env: ScreenEnv, c: Collection): () -> HoldSubject? = {
+    if (c.kind == Kind.Playlist) HoldSubject.Playlist(c, env.api.canEdit(c)) else null
 }
 
 // ------------------------------------------------------------------ Downloads

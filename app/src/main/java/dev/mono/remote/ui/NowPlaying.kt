@@ -5,6 +5,9 @@ import android.media.AudioManager
 import android.os.SystemClock
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.material.icons.rounded.IosShare
+import androidx.compose.material.icons.rounded.Add
+import androidx.compose.ui.layout.layout
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.runtime.Immutable
 import androidx.compose.animation.core.VisibilityThreshold
 import androidx.compose.animation.slideOutHorizontally
@@ -140,6 +143,7 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import dev.chrisbanes.haze.hazeSource
 import dev.mono.remote.data.Artwork
 import dev.mono.remote.data.NowPlaying
 import dev.mono.remote.data.RemoteController
@@ -246,9 +250,21 @@ fun NowPlayingScreen(
 
     geometry.lyricsT = { lyricsT.value }
 
+    // "Add to" panel: grows out of the + button.
+    val addPanel = remember { PanelState() }
+    // The player is the blur source for the Add-to panel's glass.
+    val playerHaze = remember { dev.chrisbanes.haze.HazeState() }
+    val addButton = remember { arrayOfNulls<LayoutCoordinates>(1) }
+    var stageCoords by remember { mutableStateOf<LayoutCoordinates?>(null) }
+    val panelScope = rememberCoroutineScope()
+    // The song is fixed when the panel opens, even if the track changes meanwhile.
+    var addSong by remember { mutableStateOf<SongRef?>(null) }
+    LaunchedEffect(active) { if (!active) addPanel.dismissNow() }
+
     Box(
         Modifier
             .fillMaxSize()
+            .onGloballyPositioned { stageCoords = it }
             .pointerInput(Unit) {
                 // Drag down to close; the whole sheet follows the finger.
                 val tracker = VelocityTracker()
@@ -265,7 +281,7 @@ fun NowPlayingScreen(
                 }
             },
     ) {
-        Box(Modifier.fillMaxSize().graphicsLayer { alpha = backdropAlpha() }) {
+        Box(Modifier.fillMaxSize().graphicsLayer { alpha = backdropAlpha() }.hazeSource(playerHaze)) {
             LivingBackground(art, p, active)
         }
 
@@ -274,6 +290,7 @@ fun NowPlayingScreen(
                 .graphicsLayer(foreground)
                 // Measured inside the transform, so artwork positions are in un-morphed coordinates.
                 .onGloballyPositioned { geometry.root = it; geometry.update() }
+                .hazeSource(playerHaze, zIndex = 1f)
                 .fillMaxSize()
                 .systemBarsPadding()
                 .padding(horizontal = 28.dp),
@@ -302,10 +319,24 @@ fun NowPlayingScreen(
             Box(Modifier.weight(1f).fillMaxWidth()) {
                 Column(Modifier.fillMaxSize()) {
                     Spacer(Modifier.weight(1f))
-                    Artwork(np, face, skipDir, geometry, remote, sheetProgress = progress, progress = { lyricsT.value }, onTapSmall = { showLyrics = false })
+                    Artwork(
+                        np, face, skipDir, geometry, remote, sheetProgress = progress, progress = { lyricsT.value },
+                        onTapSmall = { showLyrics = false },
+                        onSwipeUp = { showLyrics = true },
+                        onSheetDrag = onDrag,
+                        onSheetDragEnd = onDragEnd,
+                    )
                     Spacer(Modifier.weight(1f))
                     Box(Modifier.graphicsLayer { alpha = 1f - lyricsT.value }) {
-                        TitleRow(np, face, skipDir, liked, geometry, onLike = remote::toggleLike, onArtist = onArtist)
+                        TitleRow(
+                            np, face, skipDir, geometry, onArtist = onArtist,
+                            onAdd = {
+                                val n = np ?: return@TitleRow
+                                addSong = SongRef(n.uri, n.title, n.artist, n.imageUrl)
+                                panelScope.launch { addPanel.animateOpen() }
+                            },
+                            addButton = addButton, addHidden = { addPanel.showing },
+                        )
                     }
                 }
                 if (showLyrics || lyricsT.value > 0f) {
@@ -341,6 +372,29 @@ fun NowPlayingScreen(
             BottomControls(np, remote, lyricsOn = showLyrics, onLyrics = { showLyrics = !showLyrics })
             Spacer(Modifier.height(10.dp))
         }
+
+        val density = LocalDensity.current
+        fun buttonRect(): Rect {
+            val b = addButton[0]
+            val s = stageCoords
+            return if (b != null && s != null && b.isAttached && s.isAttached) s.localBoundingBoxOf(b, clipBounds = false) else Rect.Zero
+        }
+        val origin = remember {
+            PanelOrigin(
+                rect = ::buttonRect,
+                cornerPx = { buttonRect().height / 2f },
+                color = Color.White.copy(alpha = 0.14f),
+                icon = { buttonRect().center },
+            )
+        }
+        AddToPanel(
+            state = addPanel,
+            song = addSong,
+            origin = origin,
+            remote = remote,
+            haze = playerHaze,
+            onClose = { panelScope.launch { addPanel.animateClose() } },
+        )
     }
 }
 
@@ -379,6 +433,16 @@ private fun LivingBackground(art: Artwork?, p: MonoPalette, active: Boolean) {
 }
 
 private val SmallArt = 56.dp
+/** How far the big cover reaches past the controls on each side. */
+private val ArtBleed = 12.dp
+
+/** Resists more the further it's pulled (iOS-style rubber band), up to [limit]. */
+private fun rubber(d: Float, limit: Float): Float {
+    if (d == 0f) return 0f
+    val sign = if (d < 0) -1f else 1f
+    val x = kotlin.math.abs(d)
+    return sign * limit * (1f - 1f / (x * 0.55f / limit + 1f))
+}
 private val LyricsTop = 8.dp + 56.dp + 14.dp
 
 @Composable
@@ -391,6 +455,9 @@ private fun Artwork(
     sheetProgress: () -> Float,
     progress: () -> Float,
     onTapSmall: () -> Unit,
+    onSwipeUp: () -> Unit,
+    onSheetDrag: (Float) -> Unit,
+    onSheetDragEnd: (Float) -> Unit,
 ) {
     val playing = np != null && !np.paused
     // Artwork breathes: full size while playing, pulled back when paused.
@@ -404,12 +471,18 @@ private fun Artwork(
     val density = LocalDensity.current
     val scope = rememberCoroutineScope()
     val swipe = remember { Animatable(0f) }
+    // Follows the finger (rubber-banded) while swiping up toward the lyrics.
+    val lift = remember { Animatable(0f) }
     var placed by remember { mutableStateOf(Offset.Zero) }
     var sizePx by remember { mutableFloatStateOf(1f) }
     Box(
         Modifier
-            .fillMaxWidth()
-            .aspectRatio(1f)
+            // A little bigger than the controls' width: the cover reaches past their edges.
+            .layout { m, c ->
+                val side = minOf(c.maxWidth + (ArtBleed * 2).roundToPx(), c.maxHeight)
+                val placeable = m.measure(Constraints.fixed(side, side))
+                layout(c.maxWidth, side) { placeable.place((c.maxWidth - side) / 2, 0) }
+            }
             .onPlaced { placed = it.positionInParent(); sizePx = it.size.width.toFloat().coerceAtLeast(1f) }
             .onGloballyPositioned {
                 geometry.art = it
@@ -433,9 +506,36 @@ private fun Artwork(
                 scaleX = s
                 scaleY = s
                 translationX = lerp(0f, -placed.x, t)
-                translationY = lerp(0f, 8.dp.toPx() - placed.y, t)
+                translationY = lerp(0f, 8.dp.toPx() - placed.y, t) + lift.value
             }
             .then(if (progress() > 0.5f) Modifier.pressable(scaleTo = 0.95f, onClick = onTapSmall) else Modifier)
+            // Swipe the cover up for the lyrics. A downward drag still pulls the whole player down.
+            .pointerInput(Unit) {
+                val tracker = VelocityTracker()
+                var travelled = 0f
+                var up = false
+                detectVerticalDragGestures(
+                    onDragStart = { tracker.resetTracking(); travelled = 0f; up = false },
+                    onDragEnd = {
+                        val v = tracker.calculateVelocity().y
+                        if (up) {
+                            if (travelled < -size.height * 0.12f || v < -700f) onSwipeUp()
+                            scope.launch { lift.animateTo(0f, spring(dampingRatio = 0.8f, stiffness = 380f)) }
+                        } else onSheetDragEnd(v)
+                    },
+                    onDragCancel = {
+                        if (up) scope.launch { lift.animateTo(0f, SwipeSpring) } else onSheetDragEnd(0f)
+                    },
+                ) { change, dy ->
+                    change.consume()
+                    // The direction of the first movement decides; lyrics mode only ever drags the sheet.
+                    if (travelled == 0f) up = dy < 0 && progress() < 0.5f
+                    travelled += dy
+                    tracker.addPosition(change.uptimeMillis, Offset(0f, travelled))
+                    if (up) scope.launch { lift.snapTo(rubber(travelled.coerceAtMost(0f), size.height * 0.5f)) }
+                    else onSheetDrag(dy)
+                }
+            }
             // Swipe the cover: right-to-left = next song, left-to-right = previous (like Spotify).
             .pointerInput(np?.canNext, np?.canPrev) {
                 val tracker = VelocityTracker()
@@ -684,10 +784,11 @@ private fun TitleRow(
     np: NowPlaying?,
     face: TrackFace?,
     skipDir: () -> Int,
-    liked: Boolean,
     geometry: ArtGeometry,
-    onLike: () -> Unit,
     onArtist: (String, String) -> Unit,
+    onAdd: () -> Unit,
+    addButton: Array<LayoutCoordinates?>,
+    addHidden: () -> Boolean,
 ) {
     val context = LocalContext.current
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
@@ -739,33 +840,25 @@ private fun TitleRow(
             Icon(Icons.Rounded.IosShare, contentDescription = "Share", tint = Color.White, modifier = Modifier.size(18.dp))
         }
         Spacer(Modifier.width(10.dp))
-        val heartScale = remember { Animatable(1f) }
-        LaunchedEffect(liked) {
-            if (liked) {
-                heartScale.snapTo(0.6f)
-                heartScale.animateTo(1f, spring(dampingRatio = 0.4f, stiffness = 500f))
-            }
-        }
+        // Add to a playlist or Liked Songs. The panel grows out of this button (it hides meanwhile).
+        val canAdd = np?.uri?.startsWith("spotify:track:") == true
         Box(
             Modifier
                 .size(34.dp)
+                .onGloballyPositioned { addButton[0] = it }
+                .graphicsLayer { alpha = if (addHidden()) 0f else if (canAdd) 1f else 0.4f }
                 .clip(CircleShape)
                 .background(Color.White.copy(alpha = 0.14f))
-                .pressable(enabled = np != null, scaleTo = 0.85f, onClick = onLike),
+                .pressable(enabled = canAdd, scaleTo = 0.85f, onClick = onAdd),
             contentAlignment = Alignment.Center,
         ) {
-            Icon(
-                if (liked) Icons.Rounded.Favorite else Icons.Rounded.FavoriteBorder,
-                contentDescription = if (liked) "Remove from Liked Songs" else "Add to Liked Songs",
-                tint = Color.White,
-                modifier = Modifier.size(19.dp).graphicsLayer { scaleX = heartScale.value; scaleY = heartScale.value },
-            )
+            Icon(Icons.Rounded.Add, contentDescription = "Add to playlist", tint = Color.White, modifier = Modifier.size(21.dp))
         }
     }
 }
 
 /** open.spotify.com link for a track or episode (local files can't be shared). */
-private fun spotifyLink(uri: String): String? {
+internal fun spotifyLink(uri: String): String? {
     val parts = uri.split(':')
     if (parts.size != 3 || parts[0] != "spotify" || parts[1] !in setOf("track", "episode")) return null
     return "https://open.spotify.com/${parts[1]}/${parts[2]}"

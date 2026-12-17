@@ -2,8 +2,12 @@ package dev.mono.remote.data
 
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.setValue
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -25,6 +29,8 @@ data class Song(
     /** Position inside the collection it was loaded from (used to start playback there). */
     val index: Int,
     val artists: List<ArtistRef> = emptyList(),
+    /** Spotify ID of the song's album, when known. */
+    val albumId: String? = null,
 ) {
     val artistId: String? get() = artists.firstOrNull()?.id
 }
@@ -42,6 +48,9 @@ fun JSONArray?.toArtistRefs(): List<ArtistRef> =
 
 data class ArtistInfo(val id: String, val name: String, val imageUrl: String?)
 
+/** An artist's releases: albums with the most popular first, then the newest singles and EPs. */
+data class Discography(val albums: List<Collection>, val singles: List<Collection>)
+
 enum class Kind { Playlist, Album, Liked }
 
 data class Collection(
@@ -51,15 +60,24 @@ data class Collection(
     val subtitle: String,
     val imageUrl: String?,
     val kind: Kind,
+    /** Playlists: the owner's user ID, and whether others may add to it. */
+    val ownerId: String? = null,
+    val collaborative: Boolean = false,
+    /** Albums: year of release. */
+    val year: String? = null,
 )
 
 data class SearchResults(
+    val artists: List<ArtistInfo>,
     val songs: List<Song>,
     val albums: List<Collection>,
     val playlists: List<Collection>,
 )
 
 class AuthExpired : Exception("Spotify session expired")
+
+/** The login predates a permission Mono now needs (e.g. editing playlists): sign in again. */
+class NeedsPermission : Exception("Spotify needs to grant Mono another permission")
 
 data class ApiResult(val code: Int, val json: JSONObject?, val text: String = "") {
     val ok get() = code in 200..299
@@ -75,9 +93,17 @@ data class ApiResult(val code: Int, val json: JSONObject?, val text: String = ""
 class SpotifyApi(
     private val session: Session,
     private val clientId: String,
-    private val onAuthExpired: () -> Unit,
+    /** Called when the login can't be refreshed and the user has to sign in again. */
+    @Volatile var onAuthExpired: () -> Unit = {},
 ) {
     private val cache = ConcurrentHashMap<String, Any>()
+
+    /** Playlists deleted this session: hidden everywhere at once (Spotify's lists lag a little). */
+    val removedPlaylists = mutableStateListOf<String>()
+
+    /** Bumped when a playlist is created, so playlist lists reload. */
+    var playlistsVersion by mutableIntStateOf(0)
+        private set
 
     /** Bumped after every new login so screens reload. */
     var generation by mutableIntStateOf(0)
@@ -86,6 +112,9 @@ class SpotifyApi(
     @Volatile var userId: String? = null
         private set
     @Volatile var displayName: String? = null
+        private set
+    /** The user's Spotify profile picture, if they have one. */
+    @Volatile var avatarUrl: String? = null
         private set
 
     fun onLoggedIn() {
@@ -106,6 +135,8 @@ class SpotifyApi(
         val j = get("/me")
         userId = j.optString("id").ifEmpty { null }
         displayName = j.optString("display_name").ifEmpty { userId }
+        // Spotify lists the small (64px) and large (300px) versions; take the larger.
+        avatarUrl = j.optJSONArray("images").objects().maxByOrNull { it.optInt("width") }?.optString("url")?.ifEmpty { null }
         displayName ?: ""
     }
 
@@ -167,34 +198,120 @@ class SpotifyApi(
     }
 
     /**
-     * An artist's popular songs. Spotify removed "top tracks" from personal apps in Feb 2026, so if
-     * it's unavailable this falls back to a search for the artist's songs.
+     * An artist's popular songs. Spotify blocks "top tracks" for personal apps (403 since Feb
+     * 2026), so this falls back to searching the artist's songs: search ranks by popularity, so the
+     * first hits are their biggest songs. Search returns at most 10 per page, so it reads a few.
      */
     suspend fun artistTopSongs(id: String, name: String): List<Song> = cached("artistTop:$id") {
         val top = runCatching { call("GET", "/artists/$id/top-tracks?market=from_token") }.getOrNull()
         val tracks = top?.takeIf { it.ok }?.json?.optJSONArray("tracks").objects()
         val list = if (tracks.isNotEmpty()) {
             tracks.mapIndexedNotNull { i, t -> parseSong(t, i) }
-        } else {
+        } else coroutineScope {
             val q = URLEncoder.encode("artist:\"$name\"", "UTF-8")
-            get("/search?q=$q&type=track&limit=10").optJSONObject("tracks")?.optJSONArray("items").objects()
+            (0 until 4).map { page ->
+                async {
+                    runCatching {
+                        get("/search?q=$q&type=track&limit=10&offset=${page * 10}")
+                            .optJSONObject("tracks")?.optJSONArray("items").objects()
+                    }.getOrDefault(emptyList())
+                }
+            }.awaitAll().flatten()
                 .mapIndexedNotNull { i, t -> parseSong(t, i) }
-                .filter { s -> s.artistId == id }
-                .ifEmpty { emptyList() }
+                // Their own songs first, then ones they're featured on.
+                .filter { s -> s.artists.any { it.id == id } }
+                .sortedBy { s -> if (s.artistId == id) 0 else 1 }
         }
-        list.distinctBy { it.title.lowercase() }.mapIndexed { i, s -> s.copy(index = i) }
+        list.distinctBy { it.title.lowercase().substringBefore(" (").substringBefore(" - ") }
+            .take(10)
+            .mapIndexed { i, s -> s.copy(index = i) }
     }
 
-    suspend fun artistAlbums(id: String): List<Collection> = cached("artistAlbums:$id") {
-        get("/artists/$id/albums?include_groups=album,single&limit=20").optJSONArray("items").objects()
-            .mapNotNull(::parseAlbum)
-            .distinctBy { it.title.lowercase() }
+    /** Albums (up to 40) and the 10 newest singles. Spotify allows at most 10 per request here. */
+    suspend fun artistDiscography(id: String): Discography = cached("artistDisco:$id") {
+        coroutineScope {
+            suspend fun page(group: String, offset: Int) = runCatching {
+                get("/artists/$id/albums?include_groups=$group&limit=10&offset=$offset")
+            }.getOrNull()
+            val singles = async { page("single", 0)?.optJSONArray("items").objects().mapNotNull(::parseAlbum) }
+            val first = page("album", 0)
+            val total = first?.optInt("total") ?: 0
+            val rest = (10 until minOf(total, 40) step 10).map { o -> async { page("album", o) } }.awaitAll()
+            val albums = (listOf(first) + rest).flatMap { it?.optJSONArray("items").objects() }.mapNotNull(::parseAlbum)
+            Discography(
+                albums = albums.distinctBy { it.title.lowercase() },
+                singles = singles.await().distinctBy { it.title.lowercase() },
+            )
+        }
     }
+
+    /** Playlists this user can add songs to (their own and collaborative ones). */
+    suspend fun addablePlaylists(): List<Collection> {
+        me()
+        return playlists().filter { it.ownerId == userId || it.collaborative }
+    }
+
+    /**
+     * Adds a song to a playlist. Returns true on success; throws [NeedsPermission] if the login
+     * was made before Mono asked for playlist editing.
+     */
+    suspend fun addToPlaylist(playlist: Collection, songUri: String): Boolean {
+        val body = JSONObject().put("uris", JSONArray().put(songUri))
+        var r = call("POST", "/playlists/${playlist.id}/items", body)
+        if (!r.ok && r.code != 403) r = call("POST", "/playlists/${playlist.id}/tracks", body) // older API
+        if (r.code == 403 && r.isScopeError()) throw NeedsPermission()
+        if (r.ok) cache.remove("tracks:${playlist.uri}")
+        return r.ok
+    }
+
+    /** Creates a private playlist with this song in it. Returns it, or null if that failed. */
+    suspend fun createPlaylist(name: String, songUri: String?): Collection? {
+        me()
+        val body = JSONObject().put("name", name).put("public", false)
+        var r = call("POST", "/me/playlists", body)
+        if (!r.ok && r.code != 403) r = call("POST", "/users/${userId}/playlists", body) // older API
+        if (r.code == 403 && r.isScopeError()) throw NeedsPermission()
+        val created = r.takeIf { it.ok }?.json?.let(::parsePlaylist) ?: return null
+        cache.remove("playlists")
+        if (songUri != null) runCatching { addToPlaylist(created, songUri) }
+        withContext(Dispatchers.Main) { playlistsVersion++ }
+        return created
+    }
+
+    /** Whether this user may change a playlist (theirs, or collaborative). */
+    fun canEdit(c: Collection): Boolean = c.kind == Kind.Playlist && (c.collaborative || (c.ownerId != null && c.ownerId == userId))
+
+    /**
+     * Deletes a playlist the user owns, or removes someone else's from their library. (Spotify
+     * "deletes" by unfollowing: for the owner it disappears from everywhere.)
+     */
+    suspend fun deletePlaylist(c: Collection): Boolean {
+        var r = call("DELETE", "/playlists/${c.id}/followers")
+        if (!r.ok && r.code != 403) r = call("DELETE", "/me/library?uris=" + URLEncoder.encode(c.uri, "UTF-8")) // newer API
+        if (r.code == 403 && r.isScopeError()) throw NeedsPermission()
+        if (r.ok) {
+            cache.remove("playlists")
+            withContext(Dispatchers.Main) { removedPlaylists.add(c.uri) }
+        }
+        return r.ok
+    }
+
+    /** Signs in again (with the permissions Mono asks for now). */
+    fun requestPermissions() = onAuthExpired()
+
+    private fun ApiResult.isScopeError(): Boolean =
+        text.contains("scope", ignoreCase = true) || errorMessage().contains("scope", ignoreCase = true) ||
+            // Spotify sometimes says only "Forbidden": assume the missing permission.
+            errorMessage().equals("Forbidden", ignoreCase = true)
 
     suspend fun search(query: String): SearchResults {
         val q = URLEncoder.encode(query, "UTF-8")
-        val j = get("/search?q=$q&type=track,album,playlist&limit=10")
+        val j = get("/search?q=$q&type=artist,track,album,playlist&limit=10")
         return SearchResults(
+            artists = j.optJSONObject("artists")?.optJSONArray("items").objects().mapNotNull { a ->
+                val id = a.optString("id").ifEmpty { return@mapNotNull null }
+                ArtistInfo(id, a.optString("name"), a.image())
+            },
             songs = j.optJSONObject("tracks")?.optJSONArray("items").objects()
                 .mapIndexedNotNull { i, t -> parseSong(t, i) },
             albums = j.optJSONObject("albums")?.optJSONArray("items").objects().mapNotNull(::parseAlbum),
@@ -314,17 +431,25 @@ class SpotifyApi(
             durationMs = t.optLong("duration_ms"),
             index = index,
             artists = t.optJSONArray("artists").toArtistRefs(),
+            albumId = album?.optString("id")?.ifEmpty { null },
         )
     }
 
     private fun parsePlaylist(p: JSONObject): Collection? {
         val uri = p.optString("uri").ifEmpty { return null }
         val owner = p.optJSONObject("owner")?.optString("display_name").orEmpty()
-        return Collection(p.optString("id"), uri, p.optString("name"), owner, p.image(), Kind.Playlist)
+        return Collection(
+            p.optString("id"), uri, p.optString("name"), owner, p.image(), Kind.Playlist,
+            ownerId = p.optJSONObject("owner")?.optString("id")?.ifEmpty { null },
+            collaborative = p.optBoolean("collaborative"),
+        )
     }
 
     private fun parseAlbum(a: JSONObject): Collection? {
         val uri = a.optString("uri").ifEmpty { return null }
-        return Collection(a.optString("id"), uri, a.optString("name"), a.artistNames(), a.image(), Kind.Album)
+        return Collection(
+            a.optString("id"), uri, a.optString("name"), a.artistNames(), a.image(), Kind.Album,
+            year = a.optString("release_date").take(4).ifEmpty { null },
+        )
     }
 }

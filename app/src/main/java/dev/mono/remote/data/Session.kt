@@ -46,7 +46,13 @@ class Session(context: Context) {
         get() = prefs.getString(KEY_THEME, "Dark") ?: "Dark"
         set(value) = prefs.edit().putString(KEY_THEME, value).apply()
 
+    /** When an album or playlist runs out, keep the music going with similar songs. */
+    var keepPlaying: Boolean
+        get() = prefs.getBoolean(KEY_KEEP_PLAYING, true)
+        set(value) = prefs.edit().putBoolean(KEY_KEEP_PLAYING, value).apply()
+
     private companion object {
+        const val KEY_KEEP_PLAYING = "keep_playing"
         const val KEY_TOKEN = "token"
         const val KEY_EXPIRES = "expires_at"
         const val KEY_THEME = "theme"
