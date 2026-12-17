@@ -258,7 +258,7 @@ class SpotifyApi(
     suspend fun addToPlaylist(playlist: Collection, songUri: String): Boolean {
         val body = JSONObject().put("uris", JSONArray().put(songUri))
         var r = call("POST", "/playlists/${playlist.id}/items", body)
-        if (!r.ok && r.code != 403) r = call("POST", "/playlists/${playlist.id}/tracks", body) // older API
+        if (!r.ok && !r.isScopeError()) r = call("POST", "/playlists/${playlist.id}/tracks", body) // older API
         if (r.code == 403 && r.isScopeError()) throw NeedsPermission()
         if (r.ok) cache.remove("tracks:${playlist.uri}")
         return r.ok
@@ -269,7 +269,7 @@ class SpotifyApi(
         me()
         val body = JSONObject().put("name", name).put("public", false)
         var r = call("POST", "/me/playlists", body)
-        if (!r.ok && r.code != 403) r = call("POST", "/users/${userId}/playlists", body) // older API
+        if (!r.ok && !r.isScopeError()) r = call("POST", "/users/${userId}/playlists", body) // older API
         if (r.code == 403 && r.isScopeError()) throw NeedsPermission()
         val created = r.takeIf { it.ok }?.json?.let(::parsePlaylist) ?: return null
         cache.remove("playlists")
@@ -286,8 +286,10 @@ class SpotifyApi(
      * "deletes" by unfollowing: for the owner it disappears from everywhere.)
      */
     suspend fun deletePlaylist(c: Collection): Boolean {
-        var r = call("DELETE", "/playlists/${c.id}/followers")
-        if (!r.ok && r.code != 403) r = call("DELETE", "/me/library?uris=" + URLEncoder.encode(c.uri, "UTF-8")) // newer API
+        // Spotify blocks the old "unfollow" endpoint for personal apps (plain 403 "Forbidden");
+        // removing it from the library is the current way, so try that first.
+        var r = call("DELETE", "/me/library?uris=" + URLEncoder.encode(c.uri, "UTF-8"))
+        if (!r.ok) r = call("DELETE", "/playlists/${c.id}/followers") // older API
         if (r.code == 403 && r.isScopeError()) throw NeedsPermission()
         if (r.ok) {
             cache.remove("playlists")
@@ -299,10 +301,8 @@ class SpotifyApi(
     /** Signs in again (with the permissions Mono asks for now). */
     fun requestPermissions() = onAuthExpired()
 
-    private fun ApiResult.isScopeError(): Boolean =
-        text.contains("scope", ignoreCase = true) || errorMessage().contains("scope", ignoreCase = true) ||
-            // Spotify sometimes says only "Forbidden": assume the missing permission.
-            errorMessage().equals("Forbidden", ignoreCase = true)
+    /** Spotify says "Insufficient client scope" for a missing permission (a bare "Forbidden" is a blocked endpoint). */
+    private fun ApiResult.isScopeError(): Boolean = text.contains("scope", ignoreCase = true)
 
     suspend fun search(query: String): SearchResults {
         val q = URLEncoder.encode(query, "UTF-8")
