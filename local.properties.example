@@ -1,8 +1,15 @@
 # Copy this file to "local.properties" (same folder) and fill in your own values.
-# local.properties is git-ignored, so your client ID stays on your machine.
+# local.properties is git-ignored, so nothing here leaves your machine.
 
-# Your Spotify app's Client ID, from https://developer.spotify.com/dashboard
-spotify.clientId=YOUR_CLIENT_ID
+# Optional: your Spotify app's Client ID, from https://developer.spotify.com/dashboard
+# Without it, Mono asks for one on first launch (as the published APK does).
+# spotify.clientId=YOUR_CLIENT_ID
+
+# Optional: sign release builds locally with your release key (see README, Publishing a release).
+# release.keystore=C\:\\path\\to\\mono-release.jks
+# release.storePassword=...
+# release.keyAlias=mono
+# release.keyPassword=...
 
 # Path to your Android SDK. Android Studio fills this in automatically on first sync.
 # sdk.dir=C\:\\Users\\YOU\\AppData\\Local\\Android\\Sdk

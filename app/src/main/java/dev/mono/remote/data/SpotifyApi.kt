@@ -92,7 +92,8 @@ data class ApiResult(val code: Int, val json: JSONObject?, val text: String = ""
  */
 class SpotifyApi(
     private val session: Session,
-    private val clientId: String,
+    /** Read on every use: the user can change it on the setup screen. */
+    private val clientIdOf: () -> String,
     /** Called when the login can't be refreshed and the user has to sign in again. */
     @Volatile var onAuthExpired: () -> Unit = {},
 ) {
@@ -344,7 +345,7 @@ class SpotifyApi(
             try {
                 val body = "grant_type=refresh_token" +
                     "&refresh_token=" + URLEncoder.encode(refresh, "UTF-8") +
-                    "&client_id=" + URLEncoder.encode(clientId, "UTF-8")
+                    "&client_id=" + URLEncoder.encode(clientIdOf(), "UTF-8")
                 conn.outputStream.use { it.write(body.toByteArray()) }
                 when (conn.responseCode) {
                     200 -> {

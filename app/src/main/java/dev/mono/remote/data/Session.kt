@@ -1,6 +1,7 @@
 package dev.mono.remote.data
 
 import android.content.Context
+import dev.mono.remote.BuildConfig
 
 /** Stores the Web API access token and app preferences. */
 class Session(context: Context) {
@@ -46,6 +47,14 @@ class Session(context: Context) {
         get() = prefs.getString(KEY_THEME, "Dark") ?: "Dark"
         set(value) = prefs.edit().putString(KEY_THEME, value).apply()
 
+    /**
+     * The user's own Spotify app Client ID, entered on the setup screen. A build can bake one in
+     * (local.properties) as the default; published APKs don't, so everyone brings their own.
+     */
+    var clientId: String
+        get() = prefs.getString(KEY_CLIENT_ID, null)?.ifBlank { null } ?: BuildConfig.SPOTIFY_CLIENT_ID
+        set(value) = prefs.edit().putString(KEY_CLIENT_ID, value.trim()).apply()
+
     /** When an album or playlist runs out, keep the music going with similar songs. */
     var keepPlaying: Boolean
         get() = prefs.getBoolean(KEY_KEEP_PLAYING, true)
@@ -53,6 +62,7 @@ class Session(context: Context) {
 
     private companion object {
         const val KEY_KEEP_PLAYING = "keep_playing"
+        const val KEY_CLIENT_ID = "client_id"
         const val KEY_TOKEN = "token"
         const val KEY_EXPIRES = "expires_at"
         const val KEY_THEME = "theme"

@@ -10,7 +10,15 @@ val localProps = Properties().apply {
     val f = rootProject.file("local.properties")
     if (f.exists()) f.inputStream().use { load(it) }
 }
+// Optional: a Client ID baked in for your own builds. Published APKs leave it empty and ask for
+// one on first launch instead.
 val spotifyClientId: String = localProps.getProperty("spotify.clientId", "").trim()
+
+// Release signing: from environment variables (CI) or local.properties. Every release must be
+// signed with the same key, or phones refuse to install it as an update.
+fun signingValue(env: String, prop: String): String? =
+    System.getenv(env)?.ifBlank { null } ?: localProps.getProperty(prop)?.trim()?.ifBlank { null }
+val releaseKeystore = signingValue("MONO_KEYSTORE", "release.keystore")
 
 android {
     namespace = "dev.mono.remote"
@@ -20,11 +28,23 @@ android {
         applicationId = "dev.mono.remote"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.0"
+        // CI passes the run number and the git tag (v1.2.0 -> 1.2.0).
+        versionCode = System.getenv("MONO_VERSION_CODE")?.toIntOrNull() ?: 1
+        versionName = System.getenv("MONO_VERSION_NAME")?.removePrefix("v") ?: "1.0"
 
         buildConfigField("String", "SPOTIFY_CLIENT_ID", "\"$spotifyClientId\"")
         buildConfigField("String", "REDIRECT_URI", "\"mono-remote://callback\"")
+    }
+
+    signingConfigs {
+        if (releaseKeystore != null) {
+            create("release") {
+                storeFile = file(releaseKeystore)
+                storePassword = signingValue("MONO_KEYSTORE_PASSWORD", "release.storePassword")
+                keyAlias = signingValue("MONO_KEY_ALIAS", "release.keyAlias")
+                keyPassword = signingValue("MONO_KEY_PASSWORD", "release.keyPassword")
+            }
+        }
     }
 
     buildTypes {
@@ -33,8 +53,8 @@ android {
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
-            // Same key as debug, so the SHA-1 registered with Spotify still matches.
-            signingConfig = signingConfigs.getByName("debug")
+            // Your release key if one is configured; otherwise the debug key (fine for your own phone).
+            signingConfig = signingConfigs.findByName("release") ?: signingConfigs.getByName("debug")
         }
     }
     compileOptions {

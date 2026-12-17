@@ -38,6 +38,9 @@ class MainActivity : ComponentActivity() {
     private var authError by mutableStateOf<String?>(null)
     private var themeMode by mutableStateOf(ThemeMode.Dark)
     private var loginInFlight = false
+    /** The user's Spotify Client ID ("" until set up), and whether they're changing it. */
+    private var clientId by mutableStateOf("")
+    private var editingClientId by mutableStateOf(false)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge(
@@ -47,6 +50,7 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
 
         session = Session(this)
+        clientId = session.clientId
         api = MonoGraph.api(this).also { it.onAuthExpired = ::startLogin }
         remote = RemoteController(applicationContext, api)
         themeMode = runCatching { ThemeMode.valueOf(session.themeMode) }.getOrDefault(ThemeMode.Dark)
@@ -56,8 +60,23 @@ class MainActivity : ComponentActivity() {
         setContent {
             MonoTheme(themeMode) {
                 when {
-                    BuildConfig.SPOTIFY_CLIENT_ID.isBlank() -> SetupScreen()
-                    !signedIn -> WelcomeScreen(authError, onConnect = ::startLogin)
+                    clientId.isBlank() || (editingClientId && !signedIn) -> SetupScreen(
+                        initial = clientId,
+                        onCancel = if (clientId.isNotBlank()) ({ editingClientId = false }) else null,
+                        onDone = { id ->
+                            if (id != clientId) api.logout() // tokens belong to the old app
+                            session.clientId = id
+                            clientId = id
+                            editingClientId = false
+                            authError = null
+                            startLogin()
+                        },
+                    )
+                    !signedIn -> WelcomeScreen(
+                        authError,
+                        onConnect = ::startLogin,
+                        onChangeClientId = { editingClientId = true },
+                    )
                     else -> MonoApp(
                         api = api,
                         remote = remote,
@@ -84,7 +103,12 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
-        // Back from the browser without a redirect (tab closed): allow another attempt.
+        // Back from the browser without a redirect: the tab was closed, or Spotify showed an error
+        // page (a wrong Client ID or Redirect URI never redirects back). Allow another attempt.
+        if (loginInFlight && !signedIn && authError == null) {
+            authError = "Login didn't finish. If Spotify said INVALID_CLIENT, check your Client ID and that the " +
+                "Redirect URI is exactly mono-remote://callback."
+        }
         loginInFlight = false
     }
 
@@ -127,14 +151,14 @@ class MainActivity : ComponentActivity() {
      * Normally only needed once: afterwards the refresh token keeps the session alive.
      */
     private fun startLogin() {
-        if (loginInFlight || BuildConfig.SPOTIFY_CLIENT_ID.isBlank()) return
+        if (loginInFlight || clientId.isBlank()) return
         loginInFlight = true
         val pkce = PKCEInformationFactory.create()
         val state = UUID.randomUUID().toString()
         session.pendingVerifier = pkce.verifier
         session.pendingState = state
         val url = Uri.parse("https://accounts.spotify.com/authorize").buildUpon()
-            .appendQueryParameter("client_id", BuildConfig.SPOTIFY_CLIENT_ID)
+            .appendQueryParameter("client_id", clientId)
             .appendQueryParameter("response_type", "code")
             .appendQueryParameter("redirect_uri", BuildConfig.REDIRECT_URI)
             .appendQueryParameter("code_challenge_method", "S256")
@@ -163,7 +187,7 @@ class MainActivity : ComponentActivity() {
             val result = withContext(Dispatchers.IO) {
                 runCatching {
                     TokenExchangeRequest.Builder()
-                        .setClientId(BuildConfig.SPOTIFY_CLIENT_ID)
+                        .setClientId(clientId)
                         .setCode(code)
                         .setRedirectUri(BuildConfig.REDIRECT_URI)
                         .setCodeVerifier(verifier)
