@@ -724,6 +724,33 @@ class RemoteController(
         }
     }
 
+    // ---------------------------------------------------------------- radio
+
+    val radio = Radio(api)
+    private val _radioLoading = MutableStateFlow(false)
+    /** A station is being put together after a tap on Radio. */
+    val radioLoading: StateFlow<Boolean> = _radioLoading
+
+    /** Plays a fresh station of new-to-you songs from your taste (see [Radio]). */
+    fun playRadio() {
+        if (_radioLoading.value) return
+        _radioLoading.value = true
+        scope.launch {
+            try {
+                val station = radio.take()
+                if (station.isEmpty()) {
+                    _connection.value = Connection.Failed("Couldn't tune Radio. Play a few songs first, then try again.")
+                    return@launch
+                }
+                showOptimistic(station.first())
+                val uris = JSONArray().apply { station.forEach { put(it.uri) } }
+                command { d -> api.call("PUT", q("/me/player/play", d), JSONObject().put("uris", uris)) }
+            } finally {
+                _radioLoading.value = false
+            }
+        }
+    }
+
     fun playCollection(c: Collection, shuffle: Boolean) = command { d ->
         val r = api.call("PUT", q("/me/player/play", d), JSONObject().put("context_uri", c.uri))
         if (r.ok) api.call("PUT", q("/me/player/shuffle?state=$shuffle", d))

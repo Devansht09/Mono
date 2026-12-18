@@ -331,7 +331,7 @@ fun SongMenuOverlay(remote: RemoteController, haze: HazeState) {
                 val menuH = (MenuItemHeight * entries.size).toPx()
                 val topLimit = (top + 12.dp).toPx()
                 val bottomLimit = h - (bottom + 16.dp).toPx()
-                val corner = 14.dp.toPx()
+                val corner = 18.dp.toPx()
             }
         }
         val row = tg.row.translate(-overlayPos.x, -overlayPos.y)
@@ -385,7 +385,7 @@ fun SongMenuOverlay(remote: RemoteController, haze: HazeState) {
                 .then(
                     if (tg.style == HoldStyle.Row) Modifier
                         // Starts as the opaque page row, clears into the app's frosted glass.
-                        .glassBlur(haze, p)
+                        .glassBlur(haze, p, thick = true)
                         .drawBehind { drawRect(lerp(p.bg, Color.White.copy(alpha = 0.07f), menuT.value.coerceIn(0f, 1f))) }
                     else Modifier,
                 )
@@ -424,7 +424,9 @@ fun SongMenuOverlay(remote: RemoteController, haze: HazeState) {
         val m = menuRect()
         if (!panelShowing) {
             val originX = if (m.left > cardTarget.left + 1f) 0.88f else 0.12f
-            Column(
+            GlassBox(
+                haze,
+                RoundedCornerShape(18.dp),
                 Modifier
                     .offset { IntOffset(m.left.roundToInt(), m.top.roundToInt()) }
                     .width(MenuWidth)
@@ -433,12 +435,14 @@ fun SongMenuOverlay(remote: RemoteController, haze: HazeState) {
                         transformOrigin = TransformOrigin(originX, if (menuBelow) 0f else 1f)
                         scaleX = s
                         scaleY = s
-                    }
-                    .liquidGlass(haze, RoundedCornerShape(14.dp), p),
+                    },
+                thick = true,
             ) {
-                entries.forEachIndexed { i, e ->
-                    if (i > 0) HorizontalDivider(thickness = 0.5.dp, color = Color.White.copy(alpha = 0.1f))
-                    MenuItem(e)
+                Column {
+                    entries.forEachIndexed { i, e ->
+                        if (i > 0) HorizontalDivider(thickness = 0.5.dp, color = Color.White.copy(alpha = 0.1f))
+                        MenuItem(e)
+                    }
                 }
             }
         }

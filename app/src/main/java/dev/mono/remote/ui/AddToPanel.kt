@@ -214,14 +214,7 @@ fun MorphPanel(
                     shape = RectShape(r, lerp(origin.cornerPx(), corner, p.coerceIn(0f, 1f)))
                     clip = true
                 }
-                .then(if (haze != null) Modifier.hazeEffect(haze) {
-                    backgroundColor = pal.bg
-                    inputScale = HazeInputScale.Auto
-                    blurRadius = 26.dp
-                    noiseFactor = 0.03f
-                    tints = listOf(HazeTint(pal.glassTint))
-                    fallbackTint = HazeTint(pal.glassFallback)
-                } else Modifier)
+                .then(if (haze != null) Modifier.glassBlur(haze, pal, thick = true) else Modifier)
                 .drawBehind {
                     val p = t.value.coerceIn(0f, 1f)
                     drawRect(lerp(origin.color, panelColor, p))

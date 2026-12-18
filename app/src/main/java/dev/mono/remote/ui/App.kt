@@ -400,7 +400,7 @@ fun MonoApp(
             )
         }
 
-        ConnectionBanner(remote, Modifier.align(Alignment.TopCenter))
+        ConnectionBanner(remote, haze, Modifier.align(Alignment.TopCenter))
 
         // ---- Full player: composed once, then morphed (GPU transforms + clip only).
         if (playerMounted) {
@@ -409,10 +409,18 @@ fun MonoApp(
             // so one continuous shape grows out of the pill and shrinks back into it.
             val density = LocalDensity.current
             val morphShape = remember {
-                GenericShape { size, _ ->
-                    val r = density.run { lerp(30.dp.toPx(), 40.dp.toPx(), sheet.value) }
-                        .coerceAtMost(minOf(size.width, size.height) / 2f)
-                    addRoundRect(androidx.compose.ui.geometry.RoundRect(Rect(Offset.Zero, size), androidx.compose.ui.geometry.CornerRadius(r)))
+                object : androidx.compose.ui.graphics.Shape {
+                    override fun createOutline(
+                        size: androidx.compose.ui.geometry.Size,
+                        layoutDirection: androidx.compose.ui.unit.LayoutDirection,
+                        density: androidx.compose.ui.unit.Density,
+                    ): androidx.compose.ui.graphics.Outline {
+                        val r = density.run { lerp(30.dp.toPx(), 40.dp.toPx(), sheet.value) }
+                            .coerceAtMost(minOf(size.width, size.height) / 2f)
+                        return androidx.compose.ui.graphics.Outline.Rounded(
+                            androidx.compose.ui.geometry.RoundRect(Rect(Offset.Zero, size), androidx.compose.ui.geometry.CornerRadius(r)),
+                        )
+                    }
                 }
             }
             Box(
@@ -770,14 +778,13 @@ private fun MiniPlayer(
     val art by remote.artwork.collectAsStateWithLifecycle()
     val shape = RoundedCornerShape(30.dp)
 
-    Row(
+    Box(
         Modifier
             .fillMaxWidth()
             .height(60.dp)
             .onGloballyPositioned { anchor.pill = it.boundsInRoot() }
             // While morphing, the surface above *is* the pill (same glass), so hide this one.
             .graphicsLayer { alpha = if (progress() > 0.001f) 0f else 1f }
-            .liquidGlass(haze, shape, p)
             .pointerInput(Unit) {
                 // Swipe up to open, following the finger.
                 val tracker = VelocityTracker()
@@ -793,10 +800,10 @@ private fun MiniPlayer(
                     onDrag(dy)
                 }
             }
-            .pressable(scaleTo = 0.97f, onClick = onOpen)
-            .padding(start = 8.dp, end = 10.dp),
-        verticalAlignment = Alignment.CenterVertically,
+            .pressable(scaleTo = 0.97f, onClick = onOpen),
     ) {
+    Box(Modifier.matchParentSize().liquidGlass(haze, shape, p))
+    Row(Modifier.fillMaxSize().padding(start = 8.dp, end = 10.dp), verticalAlignment = Alignment.CenterVertically) {
         Box(
             Modifier
                 .size(44.dp)
@@ -846,6 +853,7 @@ private fun MiniPlayer(
             onClick = remote::togglePlay,
         )
         GlyphButton(Icons.Rounded.FastForward, "Next", Modifier.size(40.dp).miniPart(anchor, "next", progress, iconFraction = 28f / 40f), size = 28.dp, enabled = np?.canNext == true, onClick = remote::next)
+    }
     }
 }
 
@@ -972,9 +980,9 @@ private fun TabBar(tab: Tab, haze: HazeState, onSelect: (Tab) -> Unit) {
         BoxWithConstraints(
             Modifier
                 .weight(1f)
-                .fillMaxHeight()
-                .liquidGlass(haze, RoundedCornerShape(31.dp), p),
+                .fillMaxHeight(),
         ) {
+            Box(Modifier.matchParentSize().liquidGlass(haze, RoundedCornerShape(31.dp), p))
             val itemWidth = maxWidth / pillTabs.size
             val itemPx = with(LocalDensity.current) { itemWidth.toPx() }
             val index = pillTabs.indexOf(tab)
@@ -1040,10 +1048,11 @@ private fun TabBar(tab: Tab, haze: HazeState, onSelect: (Tab) -> Unit) {
         // Separate search orb
         val searchSelected = tab == Tab.Search
         val orbTint by animateColorAsState(if (searchSelected) Accent else Color.White, Motion.smooth(), label = "orb")
-        Box(
+        GlassBox(
+            haze,
+            CircleShape,
             Modifier
                 .size(62.dp)
-                .liquidGlass(haze, CircleShape, p)
                 .pressable(scaleTo = 0.88f) { onSelect(Tab.Search) },
             contentAlignment = Alignment.Center,
         ) {
@@ -1069,7 +1078,7 @@ private fun TabItem(t: Tab, selected: Boolean, modifier: Modifier, onClick: () -
 // ------------------------------------------------------------------ connection banner
 
 @Composable
-private fun ConnectionBanner(remote: RemoteController, modifier: Modifier) {
+private fun ConnectionBanner(remote: RemoteController, haze: HazeState, modifier: Modifier) {
     val conn by remote.connection.collectAsStateWithLifecycle()
     val hasAccess by remote.localAccess.collectAsStateWithLifecycle()
     val dismissed by remote.localPromptDismissed.collectAsStateWithLifecycle()
@@ -1084,15 +1093,16 @@ private fun ConnectionBanner(remote: RemoteController, modifier: Modifier) {
         exit = shrinkVertically(Motion.smooth()) + fadeOut(),
         modifier = modifier,
     ) {
-        Row(
+        GlassBox(
+            haze,
+            RoundedCornerShape(22.dp),
             Modifier
                 .padding(top = top + 50.dp, start = 16.dp, end = 16.dp)
-                .clip(RoundedCornerShape(16.dp))
-                .background(Color(0xF0302024))
-                .pressable(scaleTo = 0.97f, onClick = if (askAccess) remote::openLocalAccessSettings else remote::retry)
-                .padding(horizontal = 14.dp, vertical = 10.dp),
-            verticalAlignment = Alignment.CenterVertically,
+                .pressable(scaleTo = 0.97f, onClick = if (askAccess) remote::openLocalAccessSettings else remote::retry),
+            elevation = 14.dp,
+            thick = true,
         ) {
+        Row(Modifier.padding(horizontal = 16.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
             if (askAccess) {
                 Column(Modifier.weight(1f)) {
                     Text("Always see what Spotify is playing", style = Type.Footnote.copy(fontWeight = FontWeight.SemiBold))
@@ -1110,6 +1120,7 @@ private fun ConnectionBanner(remote: RemoteController, modifier: Modifier) {
                 Text(failed?.message ?: "", style = Type.Footnote, modifier = Modifier.weight(1f))
                 Icon(Icons.Rounded.Refresh, "Retry", tint = Accent, modifier = Modifier.padding(start = 10.dp).size(20.dp))
             }
+        }
         }
     }
 }

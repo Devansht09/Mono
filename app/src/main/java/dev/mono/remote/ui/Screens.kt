@@ -100,6 +100,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.chrisbanes.haze.HazeInputScale
+import androidx.compose.foundation.layout.offset
 import dev.chrisbanes.haze.HazeState
 import dev.chrisbanes.haze.HazeTint
 import dev.chrisbanes.haze.hazeEffect
@@ -109,6 +110,12 @@ import dev.mono.remote.data.AuthExpired
 import dev.mono.remote.data.Collection
 import dev.mono.remote.data.Kind
 import dev.mono.remote.data.RemoteController
+import androidx.compose.foundation.Canvas
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.foundation.border
 import dev.mono.remote.data.SearchResults
 import dev.mono.remote.data.Song
 import dev.mono.remote.data.SpotifyApi
@@ -244,16 +251,30 @@ fun TitledList(
             label = "titleGlide",
         )
         val collapse: () -> Float = { if (largeTitle) glide.value else barAlpha }
+        // Scroll edge: the list frosts as it slides under the status bar, the blur thinning out
+        // downward instead of ending in a line, with a little shade for the title on top.
         Box(
             Modifier
                 .fillMaxWidth()
-                .height(top + 64.dp)
+                .height(top + 72.dp)
                 .graphicsLayer { alpha = if (largeTitle) collapse() else barAlpha }
+                .hazeEffect(env.haze) {
+                    backgroundColor = p.bg
+                    inputScale = HazeInputScale.Auto
+                    blurRadius = 20.dp
+                    noiseFactor = 0f
+                    tints = listOf(HazeTint(p.bg.copy(alpha = 0.45f)))
+                    fallbackTint = HazeTint(p.bg.copy(alpha = 0.92f))
+                    mask = Brush.verticalGradient(
+                        0f to Color.Black,
+                        0.55f to Color.Black,
+                        1f to Color.Transparent,
+                    )
+                }
                 .background(
                     Brush.verticalGradient(
-                        0f to p.bg,
-                        0.45f to p.bg.copy(alpha = 0.92f),
-                        0.72f to p.bg.copy(alpha = 0.55f),
+                        0f to p.bg.copy(alpha = 0.55f),
+                        0.5f to p.bg.copy(alpha = 0.2f),
                         1f to p.bg.copy(alpha = 0f),
                     ),
                 ),
@@ -264,12 +285,15 @@ fun TitledList(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 if (backLabel != null) {
-                    Row(
-                        Modifier.pressable(scaleTo = 0.92f, onClick = env.pop).padding(end = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
+                    // A floating glass button, like the system's own back button.
+                    GlassBox(
+                        env.haze,
+                        CircleShape,
+                        Modifier.padding(start = 6.dp).size(40.dp).pressable(scaleTo = 0.88f, onClick = env.pop),
+                        elevation = 10.dp,
+                        contentAlignment = Alignment.Center,
                     ) {
-                        Icon(Icons.Rounded.ChevronLeft, "Back", tint = Accent, modifier = Modifier.size(32.dp))
-                        Text(backLabel, style = Type.Body, color = Accent, maxLines = 1)
+                        Icon(Icons.Rounded.ChevronLeft, "Back to $backLabel", tint = Color.White, modifier = Modifier.size(30.dp).offset(x = (-1).dp))
                     }
                 }
                 Spacer(Modifier.weight(1f))
@@ -474,6 +498,11 @@ fun HomeScreen(env: ScreenEnv) {
     val playlists by rememberLoad(env.api, env.api.playlistsVersion) { env.api.playlists() }
     val albums by rememberLoad(env.api) { env.api.albums() }
     val name by rememberLoad(env.api) { env.api.me() }
+    // Have a station ready before Radio is tapped.
+    LaunchedEffect(env.api.generation) {
+        kotlinx.coroutines.delay(1500)
+        env.remote.radio.prepare()
+    }
 
     TitledList(env, title = "Home", trailing = { ProfileButton(env.api, env.openSettings) }) {
         item {
@@ -486,6 +515,7 @@ fun HomeScreen(env: ScreenEnv) {
         item {
             LoadSwitch(recent, { CardRowSkeleton() }) { songs ->
                 LazyRow(contentPadding = PaddingValues(horizontal = 20.dp), horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+                    item(key = "__radio") { RadioCard(env.remote) }
                     items(songs, key = { it.uri }) { s ->
                         Card(s.title, s.artist, s.imageUrl, hold = { HoldSubject.Song(SongRef(s.uri, s.title, s.artist, s.imageUrl)) }) {
                             env.remote.playSong(s, null)
@@ -512,6 +542,72 @@ fun HomeScreen(env: ScreenEnv) {
                 }
             }
         }
+    }
+}
+
+/**
+ * Mono Radio: a slowly turning wash of colour with a broadcast glyph. Tapping tunes a station
+ * of new-to-you songs from your taste; the waves ripple outward while it's being put together.
+ */
+@Composable
+private fun RadioCard(remote: RemoteController, size: Dp = 156.dp) {
+    val p = LocalPalette.current
+    val loading by remote.radioLoading.collectAsStateWithLifecycle()
+    val spin = rememberInfiniteTransition(label = "radio")
+    val turn by spin.animateFloat(0f, 360f, infiniteRepeatable(tween(14_000, easing = LinearEasing)), label = "turn")
+    val wave by spin.animateFloat(0f, 1f, infiniteRepeatable(tween(1100, easing = LinearEasing)), label = "wave")
+    val pulse by animateFloatAsState(if (loading) 1f else 0f, Motion.smooth(), label = "pulse")
+    val shape = RoundedCornerShape(10.dp)
+    Column(Modifier.width(size).pressable(scaleTo = 0.95f, enabled = !loading, onClick = remote::playRadio)) {
+        Box(
+            Modifier
+                .size(size)
+                .clip(shape)
+                .drawBehind {
+                    // Two colour fields drifting around each other over the accent base.
+                    val c = center
+                    val r = this.size.minDimension
+                    val a = Math.toRadians(turn.toDouble())
+                    val o1 = Offset(c.x + r * 0.32f * kotlin.math.cos(a).toFloat(), c.y + r * 0.32f * kotlin.math.sin(a).toFloat())
+                    val o2 = Offset(c.x - r * 0.36f * kotlin.math.cos(a * 0.7).toFloat(), c.y - r * 0.3f * kotlin.math.sin(a * 0.7).toFloat())
+                    drawRect(Brush.linearGradient(listOf(Color(0xFFFF2D6F), Color(0xFFE0123F), Color(0xFF7A1FD6))))
+                    drawRect(Brush.radialGradient(listOf(Color(0xCCFF8A3D), Color.Transparent), o1, r * 0.75f))
+                    drawRect(Brush.radialGradient(listOf(Color(0xB35B2BFF), Color.Transparent), o2, r * 0.8f))
+                    drawRect(Brush.verticalGradient(listOf(Color.White.copy(alpha = 0.10f), Color.Transparent, Color.Black.copy(alpha = 0.18f))))
+                }
+                .border(0.5.dp, Color.White.copy(alpha = 0.14f), shape),
+            contentAlignment = Alignment.Center,
+        ) {
+            Canvas(Modifier.size(size * 0.46f)) {
+                val c = center
+                val stroke = 3.2.dp.toPx()
+                drawCircle(Color.White, radius = 5.5.dp.toPx(), center = c)
+                // Two arcs each side; while tuning they light up from the middle outward.
+                listOf(0.5f, 0.92f).forEachIndexed { i, k ->
+                    val rad = this.size.minDimension / 2f * k
+                    val lit = if (pulse > 0f) {
+                        val phase = ((wave - i * 0.3f) % 1f + 1f) % 1f
+                        1f - pulse + pulse * (0.35f + 0.65f * (1f - phase))
+                    } else 1f
+                    val arcSize = androidx.compose.ui.geometry.Size(rad * 2, rad * 2)
+                    val tl = Offset(c.x - rad, c.y - rad)
+                    val style = androidx.compose.ui.graphics.drawscope.Stroke(stroke, cap = androidx.compose.ui.graphics.StrokeCap.Round)
+                    drawArc(Color.White.copy(alpha = lit), 145f, 70f, false, tl, arcSize, style = style)
+                    drawArc(Color.White.copy(alpha = lit), -35f, 70f, false, tl, arcSize, style = style)
+                }
+            }
+            Text(
+                "RADIO",
+                style = Type.Caption.copy(fontWeight = FontWeight.Bold, letterSpacing = 1.6.sp),
+                color = Color.White.copy(alpha = 0.85f),
+                modifier = Modifier.align(Alignment.TopStart).padding(10.dp),
+            )
+        }
+        Text("Mono Radio", style = Type.Footnote, maxLines = 1, modifier = Modifier.padding(top = 7.dp))
+        Text(
+            if (loading) "Tuning in…" else "New songs for you",
+            style = Type.Footnote, color = p.secondary, maxLines = 1,
+        )
     }
 }
 

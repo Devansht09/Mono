@@ -27,6 +27,8 @@ data class MonoPalette(
     val tertiary: Color,
     val glassTint: Color,
     val glassFallback: Color,
+    /** Extra shade for dense glass (menus, panels): text stays readable over bright artwork. */
+    val glassThick: Color,
     val glassHighlight: Color,
     /** How strongly album colours show through on the now-playing screen. */
     val artGlow: Float,
@@ -43,8 +45,9 @@ fun paletteFor(mode: ThemeMode): MonoPalette = when (mode) {
         separator = Color(0x2EFFFFFF),
         secondary = Color(0xFF8E8E93),
         tertiary = Color(0xFF48484A),
-        glassTint = Color(0x5C2A2A30),
+        glassTint = Color(0x4D1E1E22),
         glassFallback = Color(0xF2242428),
+        glassThick = Color(0x52000000),
         glassHighlight = Color(0x24FFFFFF),
         artGlow = 1f,
     )
@@ -58,6 +61,7 @@ fun paletteFor(mode: ThemeMode): MonoPalette = when (mode) {
         tertiary = Color(0xFF3A3A3C),
         glassTint = Color(0x8C000000),
         glassFallback = Color(0xF7000000),
+        glassThick = Color(0x40000000),
         glassHighlight = Color(0x1FFFFFFF),
         artGlow = 0.45f,
     )
