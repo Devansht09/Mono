@@ -33,7 +33,10 @@ android {
         versionName = System.getenv("MONO_VERSION_NAME")?.removePrefix("v") ?: "1.0"
 
         buildConfigField("String", "SPOTIFY_CLIENT_ID", "\"$spotifyClientId\"")
+        // Login redirect and name; test builds override these so they don't collide with the release.
         buildConfigField("String", "REDIRECT_URI", "\"mono-remote://callback\"")
+        manifestPlaceholders["redirectScheme"] = "mono-remote"
+        manifestPlaceholders["appLabel"] = "Mono"
     }
 
     signingConfigs {
@@ -48,6 +51,14 @@ android {
     }
 
     buildTypes {
+        // Test builds are a separate app, "Mono Dev", installed next to the released Mono: its own
+        // ID, data and login redirect (add mono-remote-dev://callback in the Spotify dashboard too).
+        debug {
+            applicationIdSuffix = ".dev"
+            buildConfigField("String", "REDIRECT_URI", "\"mono-remote-dev://callback\"")
+            manifestPlaceholders["redirectScheme"] = "mono-remote-dev"
+            manifestPlaceholders["appLabel"] = "Mono Dev"
+        }
         release {
             // R8 + Compose's bundled baseline profiles: much smoother than a debug build.
             isMinifyEnabled = true

@@ -676,18 +676,19 @@ class RemoteController(
 
     fun playSong(song: Song, context: Collection?) {
         val ctx = context?.uri?.takeIf { it.isNotEmpty() }
-        val body = if (ctx != null) {
-            JSONObject().put("context_uri", ctx).put("offset", JSONObject().put("position", song.index))
-        } else {
-            JSONObject().put("uris", JSONArray().put(song.uri))
-        }
+        fun inContext(offset: JSONObject) = JSONObject().put("context_uri", ctx).put("offset", offset)
+        val alone = JSONObject().put("uris", JSONArray().put(song.uri))
         showOptimistic(song)
         command { d ->
-            val r = api.call("PUT", q("/me/player/play", d), body)
+            val path = q("/me/player/play", d)
+            if (ctx == null) return@command api.call("PUT", path, alone)
+            // Start at the song itself, not at its position: Spotify leaves unavailable (greyed-out)
+            // songs out when counting positions, so every song after one would play the next song.
+            var r = api.call("PUT", path, inContext(JSONObject().put("uri", song.uri)))
+            if (!r.ok && r.code != 404) r = api.call("PUT", path, inContext(JSONObject().put("position", song.index)))
             // Some contexts (e.g. Liked Songs) may not accept an offset: play the song alone instead.
-            if (!r.ok && r.code != 404 && ctx != null) {
-                api.call("PUT", q("/me/player/play", d), JSONObject().put("uris", JSONArray().put(song.uri)))
-            } else r
+            if (!r.ok && r.code != 404) r = api.call("PUT", path, alone)
+            r
         }
     }
 

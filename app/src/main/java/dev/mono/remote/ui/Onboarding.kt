@@ -71,7 +71,7 @@ import dev.mono.remote.data.Session
 import dev.mono.remote.data.SpotifyApi
 
 private const val DashboardUrl = "https://developer.spotify.com/dashboard"
-private const val RedirectUri = "mono-remote://callback"
+private val RedirectUri = dev.mono.remote.BuildConfig.REDIRECT_URI
 private val ClientIdPattern = Regex("^[0-9a-fA-F]{32}$")
 
 /** A Client ID that looks right: 32 hex characters (whitespace and quotes ignored). */

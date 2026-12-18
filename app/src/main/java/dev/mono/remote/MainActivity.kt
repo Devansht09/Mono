@@ -107,15 +107,15 @@ class MainActivity : ComponentActivity() {
         // page (a wrong Client ID or Redirect URI never redirects back). Allow another attempt.
         if (loginInFlight && !signedIn && authError == null) {
             authError = "Login didn't finish. If Spotify said INVALID_CLIENT, check your Client ID and that the " +
-                "Redirect URI is exactly mono-remote://callback."
+                "Redirect URI is exactly ${BuildConfig.REDIRECT_URI}."
         }
         loginInFlight = false
     }
 
-    /** Handles mono-remote://callback?code=…&state=… coming back from the browser login. */
+    /** Handles the login redirect (mono-remote://callback?code=…&state=…) from the browser. */
     private fun handleRedirect(intent: Intent?) {
         val data = intent?.data ?: return
-        if (data.scheme != "mono-remote") return
+        if (data.scheme != Uri.parse(BuildConfig.REDIRECT_URI).scheme) return
         setIntent(Intent()) // don't process the same redirect twice (e.g. on rotation)
         loginInFlight = false
         val error = data.getQueryParameter("error")

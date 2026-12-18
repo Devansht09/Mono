@@ -14,7 +14,7 @@
     <application
         android:allowBackup="false"
         android:icon="@mipmap/ic_launcher"
-        android:label="Mono"
+        android:label="${appLabel}"
         android:theme="@style/Theme.Mono">
         <activity
             android:name=".MainActivity"
@@ -26,12 +26,12 @@
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
-            <!-- Login redirect from the browser: mono-remote://callback -->
+            <!-- Login redirect from the browser: mono-remote://callback (Mono Dev: mono-remote-dev://callback) -->
             <intent-filter>
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />
                 <category android:name="android.intent.category.BROWSABLE" />
-                <data android:scheme="mono-remote" android:host="callback" />
+                <data android:scheme="${redirectScheme}" android:host="callback" />
             </intent-filter>
         </activity>
 
@@ -40,7 +40,7 @@
         <service
             android:name=".data.SpotifyListener"
             android:exported="false"
-            android:label="Mono"
+            android:label="${appLabel}"
             android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
             <intent-filter>
                 <action android:name="android.service.notification.NotificationListenerService" />
