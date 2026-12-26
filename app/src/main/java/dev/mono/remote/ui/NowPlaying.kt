@@ -56,6 +56,18 @@ import androidx.compose.foundation.gestures.animateScrollBy
 import androidx.compose.material.icons.rounded.Lyrics
 import androidx.compose.runtime.key
 import androidx.compose.runtime.produceState
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
+import dev.mono.remote.data.AudioOutput
+import dev.mono.remote.data.MotionArt
+import dev.mono.remote.data.MotionArtRepository
+import dev.mono.remote.data.audioOutputs
+import dev.mono.remote.data.Backdrop
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.statusBars
+import dev.mono.remote.data.openOutputSwitcher
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.draw.BlurredEdgeTreatment
@@ -64,13 +76,11 @@ import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.TransformOrigin
-import androidx.compose.ui.layout.onPlaced
 import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.runtime.Stable
-import androidx.compose.ui.layout.positionInParent
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.text.SpanStyle
@@ -85,7 +95,6 @@ import dev.mono.remote.data.LyricsRepository
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -126,7 +135,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -155,37 +163,35 @@ import kotlin.math.sin
 
 /**
  * Where the player's artwork is (in player-sheet coordinates), so the flying artwork used during the
- * open/close animation can land exactly on it, including the lyrics-mode thumbnail and pause scale.
+ * open/close animation can land exactly on it, including the lyrics-mode thumbnail.
  */
 @Stable
 class ArtGeometry {
+    /** The full-width cover, and the thumbnail it shrinks to in lyrics mode. */
     var big by mutableStateOf(Rect.Zero)
     var small by mutableStateOf(Rect.Zero)
     var lyricsT: () -> Float = { 0f }
-    var pauseScale: () -> Float = { 1f }
-    var bigCornerPx = 0f
     var smallCornerPx = 0f
     internal var root: LayoutCoordinates? = null
-    internal var art: LayoutCoordinates? = null
 
-    internal fun update() {
-        val r = root ?: return
-        val a = art ?: return
-        if (r.isAttached && a.isAttached) big = r.localBoundingBoxOf(a, clipBounds = false)
-    }
+    /** Top of the title: the cover never reaches far below it (short screens). */
+    internal var titleTop by mutableFloatStateOf(Float.MAX_VALUE)
 
-    /** The artwork's current on-sheet rectangle. */
-    fun visual(): Rect {
-        val t = lyricsT()
-        val ps = lerp(pauseScale(), 1f, t)
-        val c = big.center
-        val w = big.width * ps
-        val h = big.height * ps
-        val scaled = Rect(c.x - w / 2, c.y - h / 2, c.x + w / 2, c.y + h / 2)
-        return if (small.isEmpty) scaled else androidx.compose.ui.geometry.lerp(scaled, small, t)
-    }
+    /** Top of the cover: just below the status bar, so it never runs into the clock and icons. */
+    internal var coverTop by mutableFloatStateOf(0f)
 
-    fun cornerPx(): Float = lerp(bigCornerPx, smallCornerPx, lyricsT())
+    /** The big cover's height at width [w]: [aspect] times it, but never far past the title. */
+    internal fun coverHeight(w: Float, aspect: Float, overlap: Float) =
+        minOf(w * aspect, (titleTop + overlap - coverTop).coerceAtLeast(w * 0.5f))
+
+    /** Takes a still of the animated cover currently on screen, if there is one. */
+    internal var grab: (() -> VideoStill?)? = null
+    /** What the animated cover showed when the player started moving; it flies in the cover's place. */
+    var still by mutableStateOf<VideoStill?>(null)
+        private set
+
+    /** Call just before the open player starts to move. */
+    fun captureVideo() { still = grab?.invoke() }
 
     /** Shared elements (title, artist, play, next) in un-morphed player coordinates. */
     val parts = androidx.compose.runtime.mutableStateMapOf<String, Rect>()
@@ -199,6 +205,9 @@ class ArtGeometry {
         if (parts[key] != b) parts[key] = b
     }
 }
+
+/** One frame of the animated cover of the album [albumKey]. */
+class VideoStill(val albumKey: String, val image: ImageBitmap)
 
 /** Marks a shared element: measured for the morph, and hidden while its overlay flies. */
 fun Modifier.sharedPart(geometry: ArtGeometry, key: String): Modifier = this
@@ -217,6 +226,8 @@ fun NowPlayingScreen(
     progress: () -> Float,
     /** Opacity of the player's own backdrop (it grows out of the pill's glass). */
     backdropAlpha: () -> Float = { 1f },
+    /** The morphing surface in screen coordinates: the backdrop moves with it. */
+    surface: () -> Rect,
     /** Transform for everything except the background (used by the pill morph). */
     foreground: androidx.compose.ui.graphics.GraphicsLayerScope.() -> Unit = {},
     geometry: ArtGeometry,
@@ -249,6 +260,7 @@ fun NowPlayingScreen(
     }
 
     geometry.lyricsT = { lyricsT.value }
+    val density = LocalDensity.current
 
     // "Add to" panel: grows out of the + button.
     val addPanel = remember { PanelState() }
@@ -260,6 +272,12 @@ fun NowPlayingScreen(
     // The song is fixed when the panel opens, even if the track changes meanwhile.
     var addSong by remember { mutableStateOf<SongRef?>(null) }
     LaunchedEffect(active) { if (!active) addPanel.dismissNow() }
+
+    // Behind an animated cover: made from the video itself (it can differ from the still cover).
+    var videoBackdrop by remember { mutableStateOf<Pair<String, Backdrop>?>(null) }
+    val backdrop = videoBackdrop?.takeIf { it.first == face?.albumKey }?.second ?: face?.art?.backdrop
+    val statusBar = WindowInsets.statusBars.getTop(density)
+    geometry.coverTop = statusBar + with(density) { 6.dp.toPx() }
 
     Box(
         Modifier
@@ -282,15 +300,28 @@ fun NowPlayingScreen(
             },
     ) {
         Box(Modifier.fillMaxSize().graphicsLayer { alpha = backdropAlpha() }.hazeSource(playerHaze)) {
-            LivingBackground(art, p, active)
+            LivingBackground(art, backdrop, p, active && (showLyrics || lyricsT.value > 0f), geometry, surface, progress)
         }
 
-        Column(
+        Box(
             Modifier
                 .graphicsLayer(foreground)
                 // Measured inside the transform, so artwork positions are in un-morphed coordinates.
-                .onGloballyPositioned { geometry.root = it; geometry.update() }
+                .onGloballyPositioned { geometry.root = it }
                 .hazeSource(playerHaze, zIndex = 1f)
+                .fillMaxSize(),
+        ) {
+        // The cover: edge to edge below the status bar, dissolving into its own blurred extension.
+        Artwork(
+            np, face, skipDir, geometry, remote, active, sheetProgress = progress, progress = { lyricsT.value },
+            onVideoBackdrop = { key, b -> videoBackdrop = key to b },
+            onTapSmall = { showLyrics = false },
+            onSwipeUp = { showLyrics = true },
+            onSheetDrag = onDrag,
+            onSheetDragEnd = onDragEnd,
+        )
+        Column(
+            Modifier
                 .fillMaxSize()
                 .systemBarsPadding()
                 .padding(horizontal = 28.dp),
@@ -312,22 +343,34 @@ fun NowPlayingScreen(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
                 textAlign = TextAlign.Center,
-                modifier = Modifier.padding(top = 14.dp).fillMaxWidth(),
+                // Only with the lyrics: over the cover it would just be in the way of the picture.
+                modifier = Modifier.padding(top = 14.dp).fillMaxWidth().graphicsLayer { alpha = lyricsT.value },
             )
 
-            // Stage: artwork + title, or (morphed) small artwork + lyrics.
-            Box(Modifier.weight(1f).fillMaxWidth()) {
+            // Stage: room for the cover (drawn behind) + title, or small artwork + lyrics.
+            Box(
+                Modifier.weight(1f).fillMaxWidth().onGloballyPositioned { stage ->
+                    val root = geometry.root?.takeIf { it.isAttached } ?: return@onGloballyPositioned
+                    val at = root.localBoundingBoxOf(stage, clipBounds = false)
+                    with(density) {
+                        geometry.small = Rect(
+                            Offset(at.left, at.top + 8.dp.toPx()),
+                            androidx.compose.ui.geometry.Size(SmallArt.toPx(), SmallArt.toPx()),
+                        )
+                        geometry.smallCornerPx = 6.dp.toPx()
+                    }
+                },
+            ) {
                 Column(Modifier.fillMaxSize()) {
                     Spacer(Modifier.weight(1f))
-                    Artwork(
-                        np, face, skipDir, geometry, remote, sheetProgress = progress, progress = { lyricsT.value },
-                        onTapSmall = { showLyrics = false },
-                        onSwipeUp = { showLyrics = true },
-                        onSheetDrag = onDrag,
-                        onSheetDragEnd = onDragEnd,
-                    )
-                    Spacer(Modifier.weight(1f))
-                    Box(Modifier.graphicsLayer { alpha = 1f - lyricsT.value }) {
+                    Box(
+                        Modifier
+                            .onGloballyPositioned { title ->
+                                val root = geometry.root?.takeIf { it.isAttached } ?: return@onGloballyPositioned
+                                geometry.titleTop = root.localBoundingBoxOf(title, clipBounds = false).top
+                            }
+                            .graphicsLayer { alpha = 1f - lyricsT.value },
+                    ) {
                         TitleRow(
                             np, face, skipDir, geometry, onArtist = onArtist,
                             onAdd = {
@@ -369,11 +412,11 @@ fun NowPlayingScreen(
             Spacer(Modifier.height(26.dp))
             VolumeSlider(active)
             Spacer(Modifier.height(22.dp))
-            BottomControls(np, remote, lyricsOn = showLyrics, onLyrics = { showLyrics = !showLyrics })
-            Spacer(Modifier.height(10.dp))
+            BottomControls(np, remote, active, lyricsOn = showLyrics, onLyrics = { showLyrics = !showLyrics })
+            Spacer(Modifier.height(4.dp))
+        }
         }
 
-        val density = LocalDensity.current
         fun buttonRect(): Rect {
             val b = addButton[0]
             val s = stageCoords
@@ -398,15 +441,26 @@ fun NowPlayingScreen(
     }
 }
 
-/** Slowly drifting blobs of the album's colours: a "living" gradient. */
+/**
+ * The cover's blurred extension over the whole screen, moving with the opening player. With the
+ * lyrics up, slowly drifting blobs of the album's colours bring it to life.
+ */
 @Composable
-private fun LivingBackground(art: Artwork?, p: MonoPalette, active: Boolean) {
+private fun LivingBackground(
+    art: Artwork?,
+    backdrop: Backdrop?,
+    p: MonoPalette,
+    drifting: Boolean,
+    geometry: ArtGeometry,
+    surface: () -> Rect,
+    progress: () -> Float,
+) {
     val defaults = listOf(Color(0xFF3A3A44), Color(0xFF2A2A30), Color(0xFF1E1E24), Color(0xFF141418))
     val colors = (art?.colors ?: defaults).map { c ->
         animateColorAsState(c, tween(900), label = "bg").value
     }
-    // The drift only runs while the player is on screen (no wasted frames when hidden).
-    val phase = if (active) {
+    // The drift only runs while it can be seen (no wasted frames otherwise).
+    val phase = if (drifting) {
         val t = rememberInfiniteTransition(label = "drift")
         t.animateFloat(
             0f, (2 * Math.PI).toFloat(),
@@ -414,28 +468,70 @@ private fun LivingBackground(art: Artwork?, p: MonoPalette, active: Boolean) {
             label = "phase",
         ).value
     } else 0f
-    val base = if (p.mode == ThemeMode.Oled) Color.Black else colors[3].copy(alpha = 1f)
-    Canvas(Modifier.fillMaxSize().background(base)) {
+    // A new cover's backdrop comes up over the previous one, which stays solid underneath.
+    var under by remember { mutableStateOf<Backdrop?>(null) }
+    var over by remember { mutableStateOf(backdrop) }
+    val mix = remember { Animatable(1f) }
+    LaunchedEffect(backdrop) {
+        if (backdrop === over) return@LaunchedEffect
+        under = over
+        mix.snapTo(0f)
+        over = backdrop
+        mix.animateTo(1f, tween(700))
+        under = null
+    }
+    val oled = p.mode == ThemeMode.Oled
+    Canvas(Modifier.fillMaxSize().background(if (oled) Color.Black else colors[3])) {
+        val s = surface()
+        val lyrics = geometry.lyricsT()
+        fun paint(b: Backdrop, alpha: Float) {
+            val w = s.width
+            val top = s.top + geometry.coverTop * progress() - Backdrop.Above * w
+            drawImage(
+                b.image,
+                dstOffset = IntOffset(s.left.roundToInt(), top.roundToInt()),
+                dstSize = androidx.compose.ui.unit.IntSize(
+                    w.roundToInt().coerceAtLeast(1),
+                    (w * b.image.height / b.image.width).roundToInt().coerceAtLeast(1),
+                ),
+                alpha = alpha,
+                filterQuality = androidx.compose.ui.graphics.FilterQuality.High,
+            )
+        }
+        under?.let { paint(it, 1f) }
+        over?.let { paint(it, mix.value) }
+
         val w = size.width
         val h = size.height
         val r = maxOf(w, h) * 0.75f
-        val glow = p.artGlow
+        val glow = p.artGlow * lyrics * 0.7f
         fun blob(c: Color, cx: Float, cy: Float, radius: Float, a: Float) = drawCircle(
             Brush.radialGradient(listOf(c.copy(alpha = a * glow), Color.Transparent), Offset(cx, cy), radius),
             radius, Offset(cx, cy),
         )
-        blob(colors[0], w * (0.25f + 0.15f * cos(phase)), h * (0.18f + 0.08f * sin(phase)), r, 0.95f)
-        blob(colors[1], w * (0.85f + 0.12f * sin(phase * 2)), h * (0.42f + 0.10f * cos(phase)), r * 0.9f, 0.85f)
-        blob(colors[2], w * (0.20f + 0.10f * sin(phase + 1.3f)), h * (0.85f + 0.06f * cos(phase * 2)), r, 0.9f)
-        // Scrim so white text always reads well.
-        drawRect(Brush.verticalGradient(listOf(Color.Black.copy(alpha = 0.10f), Color.Black.copy(alpha = 0.38f))))
+        if (lyrics > 0f) {
+            blob(colors[0], w * (0.25f + 0.15f * cos(phase)), h * (0.18f + 0.08f * sin(phase)), r, 0.95f)
+            blob(colors[1], w * (0.85f + 0.12f * sin(phase * 2)), h * (0.42f + 0.10f * cos(phase)), r * 0.9f, 0.85f)
+            blob(colors[2], w * (0.20f + 0.10f * sin(phase + 1.3f)), h * (0.85f + 0.06f * cos(phase * 2)), r, 0.9f)
+            // Lyrics run over the bright part too.
+            drawRect(Color.Black.copy(alpha = 0.40f * lyrics))
+        }
+        // A light shade behind the clock, and a deeper one toward the bottom controls.
+        val shade = if (oled) 0.72f else 0.55f
+        drawRect(
+            Brush.verticalGradient(
+                0f to Color.Black.copy(alpha = 0.22f),
+                0.08f to Color.Transparent,
+                0.50f to Color.Transparent,
+                0.72f to Color.Black.copy(alpha = shade * 0.45f),
+                1f to Color.Black.copy(alpha = shade),
+                startY = s.top, endY = s.bottom,
+            ),
+        )
     }
 }
 
 private val SmallArt = 56.dp
-/** How far the big cover reaches past the controls on each side. */
-private val ArtBleed = 12.dp
-
 /** Resists more the further it's pulled (iOS-style rubber band), up to [limit]. */
 private fun rubber(d: Float, limit: Float): Float {
     if (d == 0f) return 0f
@@ -452,52 +548,49 @@ private fun Artwork(
     skipDir: () -> Int,
     geometry: ArtGeometry,
     remote: RemoteController,
+    active: Boolean,
     sheetProgress: () -> Float,
     progress: () -> Float,
+    onVideoBackdrop: (albumKey: String, Backdrop) -> Unit,
     onTapSmall: () -> Unit,
     onSwipeUp: () -> Unit,
     onSheetDrag: (Float) -> Unit,
     onSheetDragEnd: (Float) -> Unit,
 ) {
     val playing = np != null && !np.paused
-    // Artwork breathes: full size while playing, pulled back when paused.
-    val pauseScaleState = animateFloatAsState(
-        if (playing) 1f else 0.80f,
-        spring(dampingRatio = 0.62f, stiffness = 260f),
-        label = "artScale",
-    )
-    val pauseScale by pauseScaleState
-    geometry.pauseScale = { pauseScaleState.value }
     val density = LocalDensity.current
     val scope = rememberCoroutineScope()
     val swipe = remember { Animatable(0f) }
     // Follows the finger (rubber-banded) while swiping up toward the lyrics.
     val lift = remember { Animatable(0f) }
-    var placed by remember { mutableStateOf(Offset.Zero) }
     var sizePx by remember { mutableFloatStateOf(1f) }
+    // Grows from the square cover to the taller animated one when that starts.
+    var tallAlbum by remember { mutableStateOf<String?>(null) }
+    val aspect = animateFloatAsState(
+        if (tallAlbum != null && tallAlbum == face?.albumKey) TallAspect else 1f,
+        spring(dampingRatio = 1f, stiffness = 160f),
+        label = "aspect",
+    )
+    // The video only runs while the player is fully open; it holds still while the sheet moves.
+    val settled by remember { derivedStateOf { sheetProgress() >= 0.999f } }
     Box(
         Modifier
-            // A little bigger than the controls' width: the cover reaches past their edges.
+            // Full width; square in lyrics mode, so it shrinks into the thumbnail.
             .layout { m, c ->
-                val side = minOf(c.maxWidth + (ArtBleed * 2).roundToPx(), c.maxHeight)
-                val placeable = m.measure(Constraints.fixed(side, side))
-                layout(c.maxWidth, side) { placeable.place((c.maxWidth - side) / 2, 0) }
+                val w = c.maxWidth
+                val full = geometry.coverHeight(w.toFloat(), aspect.value, 28.dp.toPx())
+                val h = lerp(full, w.toFloat(), progress()).roundToInt().coerceAtLeast(1)
+                val placeable = m.measure(Constraints.fixed(w, h))
+                layout(w, h) { placeable.place(0, 0) }
             }
-            .onPlaced { placed = it.positionInParent(); sizePx = it.size.width.toFloat().coerceAtLeast(1f) }
             .onGloballyPositioned {
-                geometry.art = it
-                geometry.update()
-                with(density) {
-                    val b = geometry.big
-                    geometry.small = Rect(
-                        Offset(b.left - placed.x, b.top - placed.y + 8.dp.toPx()),
-                        androidx.compose.ui.geometry.Size(SmallArt.toPx(), SmallArt.toPx()),
-                    )
-                    geometry.bigCornerPx = 12.dp.toPx()
-                    geometry.smallCornerPx = 6.dp.toPx()
-                }
+                val w = it.size.width.toFloat().coerceAtLeast(1f)
+                sizePx = w
+                val full = geometry.coverHeight(w, aspect.value, with(density) { 28.dp.toPx() })
+                val next = Rect(0f, geometry.coverTop, w, geometry.coverTop + full)
+                if (geometry.big != next) geometry.big = next
             }
-            // Morph toward the small thumbnail in the top-left (lyrics mode). Pure transform: no relayout.
+            // Morph toward the small thumbnail in the top-left (lyrics mode).
             .graphicsLayer {
                 val t = progress()
                 val small = SmallArt.toPx()
@@ -505,8 +598,8 @@ private fun Artwork(
                 val s = lerp(1f, small / sizePx, t)
                 scaleX = s
                 scaleY = s
-                translationX = lerp(0f, -placed.x, t)
-                translationY = lerp(0f, 8.dp.toPx() - placed.y, t) + lift.value
+                translationX = lerp(0f, geometry.small.left, t)
+                translationY = lerp(geometry.coverTop, geometry.small.top, t) + lift.value
             }
             .then(if (progress() > 0.5f) Modifier.pressable(scaleTo = 0.95f, onClick = onTapSmall) else Modifier)
             // Swipe the cover up for the lyrics. A downward drag still pulls the whole player down.
@@ -575,19 +668,15 @@ private fun Artwork(
                 .fillMaxSize()
                 .graphicsLayer {
                     val t = progress()
-                    val s = lerp(pauseScale, 1f, t)
-                    scaleX = s
-                    scaleY = s
-                    // Keep ~6dp visible corners at thumbnail size, 12dp at full size.
-                    val cornerAtFull = 12.dp.toPx()
-                    val cornerAtSmall = 6.dp.toPx() * sizePx / SmallArt.toPx()
-                    shape = RoundedCornerShape(lerp(cornerAtFull, cornerAtSmall, t))
+                    // ~6dp visible corners at thumbnail size, none edge to edge.
+                    shape = RoundedCornerShape(lerp(0f, 6.dp.toPx() * sizePx / SmallArt.toPx(), t))
                     clip = true
-                    shadowElevation = lerp(if (playing) 30.dp.toPx() else 14.dp.toPx(), 0f, t)
+                    compositingStrategy = CompositingStrategy.Offscreen
                     // Hidden while the flying copy is animating between mini and full player.
                     val sp = sheetProgress()
                     alpha = if (sp > 0.001f && sp < 0.999f) 0f else 1f
                 }
+                .coverEdges { 1f - progress() }
                 .background(Color.White.copy(alpha = 0.08f)),
             contentAlignment = Alignment.Center,
         ) {
@@ -608,9 +697,52 @@ private fun Artwork(
                         }
                     }
                 }
+                val motion = f?.let { rememberMotionArt(it, active) }
+                if (motion != null) key(motion.url) {
+                    val album = f.albumKey
+                    var grab by remember { mutableStateOf<(() -> VideoStill?)?>(null) }
+                    MotionCover(
+                        motion,
+                        play = active && settled && playing,
+                        onReady = { frame ->
+                            val g = {
+                                val w = (geometry.big.width / 2).roundToInt().coerceAtLeast(1)
+                                frame(w, (w * if (motion.tall) TallAspect else 1f).roundToInt())
+                                    ?.let { VideoStill(album, it.asImageBitmap()) }
+                            }
+                            grab = g
+                            geometry.grab = g
+                            // Only the part of the frame that will be visible: its edges are what must match.
+                            val aspectNow = if (motion.tall) TallAspect else 1f
+                            frame(144, (144 * aspectNow).roundToInt())?.let { b ->
+                                val visible = geometry.coverHeight(sizePx, aspectNow, with(density) { 28.dp.toPx() }) / sizePx
+                                val rows = (144 * visible).roundToInt().coerceIn(1, b.height)
+                                val from = ((b.height - rows) * CoverBias).roundToInt()
+                                onVideoBackdrop(album, Backdrop.from(android.graphics.Bitmap.createBitmap(b, 0, from, b.width, rows)))
+                            }
+                            tallAlbum = album.takeIf { motion.tall }
+                        },
+                        onGone = { if (geometry.grab === grab) geometry.grab = null },
+                        bias = { lerp(CoverBias, 0.5f, progress()) },
+                    )
+                }
             }
         }
     }
+}
+
+/** The album's animated cover, once found. Not looked up in power saving mode. */
+@Composable
+private fun rememberMotionArt(f: TrackFace, active: Boolean): MotionArt? {
+    val context = LocalContext.current
+    val motion by produceState(MotionArtRepository.cached(f.artist, f.album), f.albumKey, active) {
+        value = MotionArtRepository.cached(f.artist, f.album)
+        if (!active || MotionArtRepository.isKnown(f.artist, f.album)) return@produceState
+        if (context.getSystemService(android.os.PowerManager::class.java).isPowerSaveMode) return@produceState
+        delay(500) // skipping through songs shouldn't look every one of them up
+        value = MotionArtRepository.find(f.artist, f.album)
+    }
+    return motion
 }
 
 /** Title + artist next to the thumbnail while lyrics are showing. */
@@ -866,25 +998,27 @@ internal fun spotifyLink(uri: String): String? {
 
 /** The track the cover and title are showing; lags the real track until its cover is loaded. */
 @Immutable
-data class TrackFace(val uri: String, val title: String, val artist: String, val art: Artwork?)
+data class TrackFace(val uri: String, val title: String, val artist: String, val album: String, val art: Artwork?) {
+    val albumKey: String get() = MotionArtRepository.key(artist, album)
+}
 
 @Composable
 private fun rememberTrackFace(np: NowPlaying?, art: Artwork?): TrackFace? {
     fun matching(n: NowPlaying, a: Artwork?) = a?.takeIf { n.imageUrl == null || it.key == n.imageUrl }
-    var face by remember { mutableStateOf(np?.let { TrackFace(it.uri, it.title, it.artist, matching(it, art)) }) }
-    LaunchedEffect(np?.uri, np?.title, np?.artist, np?.imageUrl, art) {
+    var face by remember { mutableStateOf(np?.let { TrackFace(it.uri, it.title, it.artist, it.album, matching(it, art)) }) }
+    LaunchedEffect(np?.uri, np?.title, np?.artist, np?.album, np?.imageUrl, art) {
         val n = np
         if (n == null) { face = null; return@LaunchedEffect }
         val a = matching(n, art)
         val cur = face
         if (cur != null && cur.uri == n.uri) {
-            face = cur.copy(title = n.title, artist = n.artist, art = a ?: cur.art)
+            face = cur.copy(title = n.title, artist = n.artist, album = n.album, art = a ?: cur.art)
             return@LaunchedEffect
         }
         // New track: give its cover a moment to load (this effect restarts the moment it does),
         // so picture and title slide together instead of a blank square sliding in.
         if (a == null && cur != null && n.imageUrl != null) delay(450)
-        face = TrackFace(n.uri, n.title, n.artist, a)
+        face = TrackFace(n.uri, n.title, n.artist, n.album, a)
     }
     return face
 }
@@ -1087,17 +1221,62 @@ private fun VolumeSlider(active: Boolean) {
 }
 
 @Composable
-private fun BottomControls(np: NowPlaying?, remote: RemoteController, lyricsOn: Boolean, onLyrics: () -> Unit) {
-    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceAround, verticalAlignment = Alignment.CenterVertically) {
+private fun BottomControls(np: NowPlaying?, remote: RemoteController, active: Boolean, lyricsOn: Boolean, onLyrics: () -> Unit) {
+    // Lyrics on the left, the device in the middle, playback modes on the right.
+    Box(Modifier.fillMaxWidth()) {
         ToggleChip(active = lyricsOn, enabled = true, onClick = onLyrics) {
             Icon(Icons.Rounded.Lyrics, "Lyrics", Modifier.size(22.dp))
         }
-        ToggleChip(active = np?.shuffle == true, enabled = np != null, onClick = remote::toggleShuffle) {
-            Icon(Icons.Rounded.Shuffle, "Shuffle", Modifier.size(22.dp))
+        OutputButton(remote, active, Modifier.align(Alignment.TopCenter))
+        Row(Modifier.align(Alignment.TopEnd), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            ToggleChip(active = np?.shuffle == true, enabled = np != null, onClick = remote::toggleShuffle) {
+                Icon(Icons.Rounded.Shuffle, "Shuffle", Modifier.size(22.dp))
+            }
+            ToggleChip(active = (np?.repeatMode ?: 0) != 0, enabled = np != null, onClick = remote::cycleRepeat) {
+                Icon(if (np?.repeatMode == 1) Icons.Rounded.RepeatOne else Icons.Rounded.Repeat, "Repeat", Modifier.size(22.dp))
+            }
         }
-        ToggleChip(active = (np?.repeatMode ?: 0) != 0, enabled = np != null, onClick = remote::cycleRepeat) {
-            Icon(if (np?.repeatMode == 1) Icons.Rounded.RepeatOne else Icons.Rounded.Repeat, "Repeat", Modifier.size(22.dp))
+    }
+}
+
+/** What the music is playing on, with its name below. Tap to switch devices. */
+@Composable
+private fun OutputButton(remote: RemoteController, active: Boolean, modifier: Modifier) {
+    val context = LocalContext.current
+    val connect by remote.connectOutput.collectAsStateWithLifecycle()
+    val here by produceState(AudioOutput.Phone, active) {
+        if (active) audioOutputs(context).collect { value = it }
+    }
+    val output = connect ?: here
+    Column(
+        modifier.pressable(scaleTo = 0.9f) { openOutputSwitcher(context) },
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        Box(Modifier.height(32.dp), contentAlignment = Alignment.Center) {
+            AnimatedContent(
+                targetState = output.kind,
+                transitionSpec = {
+                    (scaleIn(Motion.bouncy(), initialScale = 0.5f) + fadeIn(tween(120)))
+                        .togetherWith(scaleOut(tween(140), targetScale = 0.5f) + fadeOut(tween(100)))
+                },
+                contentAlignment = Alignment.Center,
+                label = "output",
+            ) { kind ->
+                CompositionLocalProvider(LocalContentColor provides Color.White.copy(alpha = if (output.name != null) 0.9f else 0.6f)) {
+                    OutputIcon(kind, "Playing on ${output.name ?: "this phone"}. Change device")
+                }
+            }
         }
+        // The line is always there, so nothing shifts when headphones connect.
+        Text(
+            output.name.orEmpty(),
+            style = Type.Caption,
+            color = Color.White.copy(alpha = 0.6f),
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            textAlign = TextAlign.Center,
+            modifier = Modifier.padding(top = 2.dp).widthIn(min = 64.dp, max = 220.dp),
+        )
     }
 }
 

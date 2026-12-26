@@ -21,6 +21,10 @@ Spotify's Web API (Spotify Connect). You need Spotify Premium.
   </tr>
 </table>
 
+Now Playing shows the cover edge to edge, and an animated cover when the album has one. Spotify
+doesn't offer those to other apps, so Mono looks the album up on Apple Music's public pages (it
+sends only the artist and album name). Turn on power saving to skip animated covers.
+
 ## Install
 
 1. On your phone, download the latest `Mono-….apk` from

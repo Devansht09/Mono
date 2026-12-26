@@ -58,8 +58,6 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Stable
-import androidx.compose.runtime.State
-import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
@@ -80,7 +78,6 @@ import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.geometry.Rect
 import android.os.SystemClock
-import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.foundation.layout.wrapContentSize
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.unit.IntSize
@@ -99,11 +96,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import dev.chrisbanes.haze.HazeInputScale
+import androidx.compose.runtime.State
 import androidx.compose.foundation.layout.offset
 import dev.chrisbanes.haze.HazeState
-import dev.chrisbanes.haze.HazeTint
-import dev.chrisbanes.haze.hazeEffect
 import dev.chrisbanes.haze.hazeSource
 import dev.mono.remote.data.ArtistInfo
 import dev.mono.remote.data.AuthExpired
@@ -189,36 +184,21 @@ private fun Modifier.boundsInto(ref: Array<Rect?>) = onGloballyPositioned { ref[
 
 // ------------------------------------------------------------------ scaffold
 
-/**
- * Large title that scrolls with content; once it's gone a compact glass bar with the small
- * title fades in on top, blurring the list beneath it.
- */
+/** Large title that scrolls with the content, under floating buttons. There's no top bar. */
 @Composable
 fun TitledList(
     env: ScreenEnv,
     title: String,
     largeTitle: Boolean = true,
     backLabel: String? = null,
-    collapseAfterItem: Int = 0,
     /** First item draws under the status bar (e.g. an artist photo). */
     heroHeader: Boolean = false,
-    /** Fade the small centred title in once scrolled (off for pages whose header says it all). */
-    compactTitle: Boolean = true,
     trailing: (@Composable () -> Unit)? = null,
     listState: LazyListState = rememberLazyListState(),
     content: LazyListScope.() -> Unit,
 ) {
     val p = LocalPalette.current
     val top = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
-    val threshold = with(LocalDensity.current) { 44.dp.toPx() }
-    val collapsed by remember {
-        derivedStateOf {
-            listState.firstVisibleItemIndex > collapseAfterItem ||
-                (listState.firstVisibleItemIndex == collapseAfterItem && listState.firstVisibleItemScrollOffset > threshold)
-        }
-    }
-    val barAlpha by animateFloatAsState(if (collapsed) 1f else 0f, tween(200), label = "bar")
-
     Box(Modifier.fillMaxSize().background(p.bg)) {
         LazyColumn(
             state = listState,
@@ -236,49 +216,6 @@ fun TitledList(
             content()
         }
 
-        // Top chrome: no bar, just a soft fade of the background so content dissolves under the
-        // status bar. On large-title screens one title glides from top-left (large) to
-        // top-centre (compact) as the list scrolls.
-        val density = LocalDensity.current
-        // The fade behind the status bar eases in once the list passes a small threshold.
-        val glideAt = with(density) { 28.dp.toPx() }
-        val docked by remember {
-            derivedStateOf { listState.firstVisibleItemIndex > 0 || listState.firstVisibleItemScrollOffset > glideAt }
-        }
-        val glide = animateFloatAsState(
-            if (docked) 1f else 0f,
-            tween(560, easing = CubicBezierEasing(0.32f, 0.72f, 0f, 1f)),
-            label = "titleGlide",
-        )
-        val collapse: () -> Float = { if (largeTitle) glide.value else barAlpha }
-        // Scroll edge: the list frosts as it slides under the status bar, the blur thinning out
-        // downward instead of ending in a line, with a little shade for the title on top.
-        Box(
-            Modifier
-                .fillMaxWidth()
-                .height(top + 72.dp)
-                .graphicsLayer { alpha = if (largeTitle) collapse() else barAlpha }
-                .hazeEffect(env.haze) {
-                    backgroundColor = p.bg
-                    inputScale = HazeInputScale.Auto
-                    blurRadius = 20.dp
-                    noiseFactor = 0f
-                    tints = listOf(HazeTint(p.bg.copy(alpha = 0.45f)))
-                    fallbackTint = HazeTint(p.bg.copy(alpha = 0.92f))
-                    mask = Brush.verticalGradient(
-                        0f to Color.Black,
-                        0.55f to Color.Black,
-                        1f to Color.Transparent,
-                    )
-                }
-                .background(
-                    Brush.verticalGradient(
-                        0f to p.bg.copy(alpha = 0.55f),
-                        0.5f to p.bg.copy(alpha = 0.2f),
-                        1f to p.bg.copy(alpha = 0f),
-                    ),
-                ),
-        )
         Box(Modifier.fillMaxWidth().height(top + 44.dp)) {
             Row(
                 Modifier.fillMaxWidth().padding(top = top).height(44.dp).padding(horizontal = 8.dp),
@@ -298,21 +235,6 @@ fun TitledList(
                 }
                 Spacer(Modifier.weight(1f))
                 if (!largeTitle) trailing?.invoke()
-            }
-            if (!largeTitle && compactTitle) {
-                Text(
-                    title,
-                    style = Type.Headline,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    textAlign = TextAlign.Center,
-                    modifier = Modifier
-                        .align(Alignment.BottomCenter)
-                        .padding(horizontal = 96.dp)
-                        .height(44.dp)
-                        .padding(top = 11.dp)
-                        .graphicsLayer { alpha = barAlpha },
-                )
             }
         }
     }
@@ -693,7 +615,7 @@ fun DetailScreen(env: ScreenEnv, c: Collection, backLabel: String) {
     val p = LocalPalette.current
     val tracks by rememberLoad(env.api, c.uri) { env.api.tracks(c) }
 
-    TitledList(env, title = c.title, largeTitle = false, backLabel = backLabel, collapseAfterItem = 0, compactTitle = false) {
+    TitledList(env, title = c.title, largeTitle = false, backLabel = backLabel) {
         item(key = "header") {
             DisposableEffect(Unit) { onDispose { env.heroSink(null) } }
             Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp), horizontalAlignment = Alignment.CenterHorizontally) {
@@ -917,7 +839,7 @@ fun ArtistScreen(env: ScreenEnv, artistId: String, name: String, backLabel: Stri
     val disco by rememberLoad(env.api, artistId) { env.api.artistDiscography(artistId) }
     val image = (info as? Load.Ok)?.value?.imageUrl
 
-    TitledList(env, title = name, largeTitle = false, backLabel = backLabel, collapseAfterItem = 0, heroHeader = true) {
+    TitledList(env, title = name, largeTitle = false, backLabel = backLabel, heroHeader = true) {
         item(key = "hero") {
             Box(Modifier.fillMaxWidth().aspectRatio(1f)) {
                 Art(image, Modifier.fillMaxSize(), corner = 0.dp)

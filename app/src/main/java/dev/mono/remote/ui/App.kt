@@ -18,6 +18,17 @@ import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.ColorFilter
+import androidx.compose.ui.graphics.CompositingStrategy
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.drawscope.DrawScope
+import androidx.compose.ui.graphics.drawscope.clipPath
+import androidx.compose.ui.graphics.drawscope.scale
+import androidx.compose.ui.graphics.drawscope.translate
+import androidx.compose.ui.graphics.vector.rememberVectorPainter
+import dev.mono.remote.data.MotionArtRepository
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
@@ -262,12 +273,14 @@ fun MonoApp(
 
     fun settleSheet(open: Boolean, velocityPxPerSec: Float = 0f) {
         if (open) playerMounted = true
+        if (sheet.value >= 0.999f) artGeometry.captureVideo()
         scope.launch {
             sheet.animateTo(if (open) 1f else 0f, sheetSpring, initialVelocity = -velocityPxPerSec / screenHeight)
         }
     }
     fun dragSheet(dy: Float) {
         playerMounted = true
+        if (sheet.value >= 0.999f) artGeometry.captureVideo()
         scope.launch { sheet.snapTo((sheet.value - dy / screenHeight).coerceIn(0f, 1f)) }
     }
     fun endDrag(velocityY: Float) {
@@ -460,6 +473,7 @@ fun MonoApp(
                     active = playerVisible,
                     progress = { sheet.value },
                     backdropAlpha = { Morph.surfaceAlpha(sheet.value) },
+                    surface = { Morph.surface(sheet.value, miniAnchor.pill, screenWidth, screenHeight) },
                     foreground = {
                         val t = sheet.value
                         val r = Morph.surface(t, miniAnchor.pill, size.width, size.height)
@@ -502,9 +516,9 @@ fun MonoApp(
 }
 
 /**
- * While the sheet moves, the artwork is drawn here (above everything, unclipped) and travels
- * from the mini player's thumbnail to its place on the full player. Fixed-size layout, moved and
- * scaled purely on the GPU.
+ * While the sheet moves, the artwork is drawn here (above everything) and travels from the mini
+ * player's thumbnail to the full-width cover. One picture throughout: its frame grows, and its
+ * bottom edge dissolves as it opens. An animated cover flies as the frame it stopped on.
  */
 @Composable
 private fun FlyingArtwork(
@@ -516,40 +530,65 @@ private fun FlyingArtwork(
     screenHeight: () -> Float,
 ) {
     val art by remote.artwork.collectAsStateWithLifecycle()
-    val density = LocalDensity.current
-    val baseSize = with(density) { geometry.big.width.coerceAtLeast(1f).toDp() }
-    Box(
+    val np by remote.nowPlaying.collectAsStateWithLifecycle()
+    val note = rememberVectorPainter(Icons.Rounded.MusicNote)
+    val album = np?.let { MotionArtRepository.key(it.artist, it.album) }
+    androidx.compose.foundation.Canvas(
         Modifier
-            .requiredSize(baseSize)
+            .fillMaxSize()
             .graphicsLayer {
                 val t = progress()
-                if (t <= 0.001f || t >= 0.999f || geometry.big.isEmpty || mini.rect.isEmpty) {
-                    alpha = 0f
-                    return@graphicsLayer
-                }
-                alpha = 1f
-                val surface = Morph.surface(t, mini.pill, screenWidth(), screenHeight())
-                val full = Morph.mapContent(geometry.visual(), surface, screenWidth(), screenHeight())
-                val r = lerp(mini.rect, full, t)
-                val base = geometry.big.width.coerceAtLeast(1f)
-                val s = r.width / base
-                transformOrigin = TransformOrigin(0f, 0f)
-                // requiredSize centres the box in its parent; undo that offset.
-                translationX = r.left - (size.width - base) / 2f
-                translationY = r.top
-                scaleX = s
-                scaleY = s
-                val cornerScreen = lerp(mini.rect.width / 2f, geometry.cornerPx(), t)
-                shape = RoundedCornerShape(cornerScreen / s)
-                clip = true
-                shadowElevation = lerp(0f, 24.dp.toPx(), t)
-            }
-            .background(Color(0xFF2C2C2E)),
-        contentAlignment = Alignment.Center,
+                alpha = if (t <= 0.001f || t >= 0.999f) 0f else 1f
+                compositingStrategy = CompositingStrategy.Offscreen
+            },
     ) {
-        val a = art
-        if (a != null) Image(a.image, null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
-        else Icon(Icons.Rounded.MusicNote, null, tint = Color.White.copy(alpha = 0.3f), modifier = Modifier.fillMaxSize(0.35f))
+        val t = progress()
+        if (t <= 0.001f || t >= 0.999f || geometry.big.isEmpty || mini.rect.isEmpty) return@Canvas
+        val lyrics = geometry.lyricsT()
+        val surface = Morph.surface(t, mini.pill, screenWidth(), screenHeight())
+        // Edge to edge on the morphing surface, whatever its width is right now.
+        val coverTop = surface.top + geometry.big.top * t
+        val cover = Rect(
+            surface.left, coverTop, surface.right,
+            // A tall cover only gets its extra height near the end, clear of the title before that.
+            coverTop + surface.width * lerp(1f, geometry.big.height / geometry.big.width, t * t),
+        )
+        val thumb = Morph.mapContent(geometry.small, surface, screenWidth(), screenHeight())
+        // Runs ahead of the sheet as it opens, so the cover soon spans its width.
+        val grown = lerp(t, 1f - (1f - t) * (1f - t), t)
+        // Moves relative to the surface, so it stays pinned to its top corner while it grows.
+        val r = lerp(
+            mini.rect.translate(-mini.pill.topLeft),
+            lerp(cover, thumb, lyrics).translate(-surface.topLeft),
+            grown,
+        ).translate(surface.topLeft)
+        val corner = lerp(mini.rect.width / 2f, geometry.smallCornerPx * lyrics, t)
+        val bias = lerp(0.5f, lerp(CoverBias, 0.5f, lyrics), t)
+        val outline = Path().apply {
+            addRoundRect(androidx.compose.ui.geometry.RoundRect(r, androidx.compose.ui.geometry.CornerRadius(corner)))
+        }
+        clipPath(outline) {
+            drawRect(Color(0xFF2C2C2E), r.topLeft, r.size)
+            val a = art
+            if (a != null) drawCropped(a.image, r, bias)
+            else {
+                val side = r.width * 0.35f
+                translate(r.center.x - side / 2, r.center.y - side / 2) {
+                    with(note) { draw(Size(side, side), alpha = 0.3f, colorFilter = ColorFilter.tint(Color.White)) }
+                }
+            }
+            // One picture all the way; it only gives way to the still cover at thumbnail size.
+            geometry.still?.takeIf { it.albumKey == album }?.let { drawCropped(it.image, r, bias, alpha = (t / 0.12f).coerceAtMost(1f)) }
+        }
+        coverEdges(r, grown * (1f - lyrics))
+    }
+}
+
+/** Fills [r] with [image], keeping its proportions. [bias] 0.5 shows its middle, 0 its top. */
+private fun DrawScope.drawCropped(image: ImageBitmap, r: Rect, bias: Float, alpha: Float = 1f) {
+    val s = maxOf(r.width / image.width, r.height / image.height)
+    translate(r.center.x - image.width * s / 2f, r.top + (r.height - image.height * s) * bias) {
+        scale(s, pivot = Offset.Zero) { drawImage(image, alpha = alpha) }
     }
 }
 

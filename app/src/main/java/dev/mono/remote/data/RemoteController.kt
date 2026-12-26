@@ -61,7 +61,15 @@ data class Artwork(
     val key: String,
     val image: ImageBitmap,
     val colors: List<Color>,
+    /** The cover spread over the whole screen, behind the player. */
+    val backdrop: Backdrop,
 )
+
+private fun darkened(c: Int): Int {
+    var out = c
+    while (ColorUtils.calculateLuminance(out) > 0.22) out = ColorUtils.blendARGB(out, 0xFF000000.toInt(), 0.18f)
+    return out
+}
 
 sealed interface Connection {
     data object Idle : Connection
@@ -100,6 +108,10 @@ class RemoteController(
 
     private val _playingFrom = MutableStateFlow<String?>(null)
     val playingFrom: StateFlow<String?> = _playingFrom
+
+    private val _connectOutput = MutableStateFlow<AudioOutput?>(null)
+    /** The other device Spotify is playing on (Spotify Connect), or null when it's this phone. */
+    val connectOutput: StateFlow<AudioOutput?> = _connectOutput
 
     private val _liked = MutableStateFlow(false)
     val liked: StateFlow<Boolean> = _liked
@@ -283,8 +295,10 @@ class RemoteController(
                     lastImageUrl = localArtKey
                     val bmp = t.art
                     scope.launch {
-                        val colors = withContext(Dispatchers.Default) { extractColors(bmp) }
-                        if (lastImageUrl == localArtKey) _artwork.value = Artwork(localArtKey, bmp.asImageBitmap(), colors)
+                        val a = withContext(Dispatchers.Default) {
+                            Artwork(localArtKey, bmp.asImageBitmap(), extractColors(bmp), Backdrop.from(bmp))
+                        }
+                        if (lastImageUrl == localArtKey) _artwork.value = a
                     }
                 }
             }
@@ -318,6 +332,7 @@ class RemoteController(
         val empty = r.code == 204 || (r.ok && r.json?.optJSONObject("item") == null)
         // Spotify's servers often "forget" the phone while Spotify is open and idle. The phone's
         // own session knows better: show that instead of an empty player.
+        if (empty) _connectOutput.value = null
         if (empty) local.track.value?.let { applyLocal(it); return !it.paused }
 
         when {
@@ -350,6 +365,7 @@ class RemoteController(
         _connection.value = Connection.Connected
         emptySince = 0L
         val j = r.json!!
+        _connectOutput.value = j.optJSONObject("device")?.let(::connectOutputOf)
         val item = j.getJSONObject("item")
         val uri = item.optString("uri")
         // The phone is playing something else than the servers think (they lag): trust the phone.
@@ -412,6 +428,18 @@ class RemoteController(
         return playing
     }
 
+    private fun connectOutputOf(device: JSONObject): AudioOutput? {
+        val name = device.optString("name").ifEmpty { return null }
+        val kind = when (device.optString("type").lowercase()) {
+            "smartphone" -> return null
+            "computer", "tablet" -> OutputKind.Computer
+            "tv", "stb", "castvideo", "gameconsole" -> OutputKind.Tv
+            "automobile" -> OutputKind.Car
+            else -> OutputKind.Speaker
+        }
+        return AudioOutput.named(name, kind)
+    }
+
     private suspend fun loadArtwork(url: String) {
         val a = decodeArtwork(url) ?: return
         if (lastImageUrl == url) _artwork.value = a
@@ -423,8 +451,9 @@ class RemoteController(
             val req = ImageRequest.Builder(appContext).data(url).allowHardware(false).build()
             (images.execute(req) as? SuccessResult)?.drawable?.toBitmap()
         } ?: return null
-        val colors = withContext(Dispatchers.Default) { extractColors(bmp) }
-        val a = Artwork(url, bmp.asImageBitmap(), colors)
+        val a = withContext(Dispatchers.Default) {
+            Artwork(url, bmp.asImageBitmap(), extractColors(bmp), Backdrop.from(bmp))
+        }
         synchronized(artCache) { artCache[url] = a }
         return a
     }
@@ -495,11 +524,7 @@ class RemoteController(
             p.getMutedColor(fallback),
             p.getDarkVibrantColor(p.getDarkMutedColor(fallback)),
         )
-        return picks.map { c ->
-            var out = c
-            while (ColorUtils.calculateLuminance(out) > 0.22) out = ColorUtils.blendARGB(out, 0xFF000000.toInt(), 0.18f)
-            Color(out)
-        }
+        return picks.map { Color(darkened(it)) }
     }
 
     // ---------------------------------------------------------------- liked songs
